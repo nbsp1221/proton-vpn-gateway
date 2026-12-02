@@ -3,14 +3,14 @@ package gateway
 import (
 	"net"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestInvalidPowerMessageAfterSwitchRecovery(t *testing.T) {
 	original := switchSocket
-	switchSocket = filepath.Join(t.TempDir(), "switch.sock")
+	t.Chdir(t.TempDir())
+	switchSocket = "switch.sock"
 	t.Cleanup(func() { switchSocket = original })
 	c := controller{invalidPower: true, needsInitialBlock: true}
 	c.tick(false)
