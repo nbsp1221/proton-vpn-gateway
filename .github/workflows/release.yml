@@ -1,61 +1,71 @@
-name: Publish gateway image
+name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [closed]
 
 permissions: {}
 
-concurrency:
-  group: publish-ghcr
-  queue: max
-
 jobs:
+  version:
+    name: Update release PR
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: gateway-release-pr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          pr-title: '🔖 Release Proton VPN Gateway'
+          commit-message: '🔖 Version Proton VPN Gateway'
+          version-script: npm run release:version
+
   publish:
-    name: Publish to GHCR (linux/amd64)
+    name: Publish merged release
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'changeset-release/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    concurrency:
+      group: publish-ghcr
+      queue: max
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve the image version
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          version=${RELEASE_TAG#v}
-          number='(0|[1-9][0-9]*)'
-          identifier='(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)'
-          pattern="^${number}\\.${number}\\.${number}(-${identifier}(\\.${identifier})*)?$"
-          if [[ $RELEASE_TAG != v* || ! $version =~ $pattern || ${#version} -gt 128 ]]; then
-            echo 'Expected a Docker-compatible release tag such as v1.2.3 or v1.2.3-rc.1' >&2
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "REPOSITORY=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - name: Verify the release image
-        run: bash scripts/verify-image.sh
-      - name: Sign in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the verified image
-        run: |
-          docker tag proton-vpn-gateway:ci "$REPOSITORY:$VERSION"
-          docker push "$REPOSITORY:$VERSION"
-      - name: Update latest for the current stable release
-        if: ${{ !github.event.release.prerelease && !contains(env.VERSION, '-') }}
+      - name: Publish the verified image and release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ github.event.release.id }}
-        run: |
-          latest_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .id)
-          if [[ $RELEASE_ID == "$latest_id" ]]; then
-            docker tag proton-vpn-gateway:ci "$REPOSITORY:latest"
-            docker push "$REPOSITORY:latest"
-          fi
+        run: bash scripts/publish-release.sh

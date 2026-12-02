@@ -28,5 +28,5 @@ tailscaled.state
 .env.*
 !.env.example
 
-web/node_modules/
+node_modules/
 web/dist/
