@@ -27,22 +27,23 @@ type Status struct {
 }
 
 type controller struct {
-	op               sync.Mutex
-	mu               sync.RWMutex
-	cat              Catalog
-	active           Record
-	status           Status
-	invalidPower     bool
-	recoverCommitted bool
-	cleanupNote      string
-	retryAfter       time.Time
-	retryDelay       time.Duration
-	refreshError     string
-	bad              map[string]time.Time
-	failures         int
-	lastChange       time.Time
-	refresh          time.Duration
-	apiKey           string
+	op                sync.Mutex
+	mu                sync.RWMutex
+	cat               Catalog
+	active            Record
+	status            Status
+	invalidPower      bool
+	needsInitialBlock bool
+	recoverCommitted  bool
+	cleanupNote       string
+	retryAfter        time.Time
+	retryDelay        time.Duration
+	refreshError      string
+	bad               map[string]time.Time
+	failures          int
+	lastChange        time.Time
+	refresh           time.Duration
+	apiKey            string
 }
 
 func newController() (*controller, error) {
@@ -50,7 +51,7 @@ func newController() (*controller, error) {
 	if e != nil {
 		return nil, e
 	}
-	c := &controller{active: r, bad: map[string]time.Time{}, refresh: 5 * time.Minute}
+	c := &controller{needsInitialBlock: true, active: r, bad: map[string]time.Time{}, refresh: 5 * time.Minute}
 	if s := os.Getenv("REFRESH_INTERVAL"); s != "" {
 		v, e := time.ParseDuration(s)
 		if e != nil || v < time.Minute {
@@ -130,6 +131,9 @@ func (c *controller) commitPolicy(p Policy) error {
 
 // Callers serialize selection, verification and rollback using op.
 func (c *controller) selectNode(p Policy, manual, fault bool) error {
+	if err := c.initializeSwitch(); err != nil {
+		return err
+	}
 	n, e := c.choose(p, fault)
 	if e != nil {
 		return e
@@ -157,11 +161,11 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 		}
 		return nil
 	}
-	if e := setEgress("blocked"); e != nil {
-		return e
-	}
 	r, e := issueProfile(n)
 	if e != nil {
+		return e
+	}
+	if e := setEgress("blocked"); e != nil {
 		return e
 	}
 	// On a timeout the settings may already have reached Gluetun.
@@ -222,9 +226,25 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 	return nil
 }
 
+// Callers hold op. Keep the management listener available while the switch starts.
+func (c *controller) initializeSwitch() error {
+	if !c.needsInitialBlock {
+		return nil
+	}
+	if err := setEgress("blocked"); err != nil {
+		return err
+	}
+	c.needsInitialBlock = false
+	return nil
+}
+
 func (c *controller) tick(refresh bool) {
 	c.op.Lock()
 	defer c.op.Unlock()
+	if err := c.initializeSwitch(); err != nil {
+		c.setMessage(err.Error())
+		return
+	}
 	if c.invalidPower {
 		if err := setEgress("blocked"); err != nil {
 			c.setMessage(err.Error())
@@ -234,8 +254,6 @@ func (c *controller) tick(refresh bool) {
 	if !c.status.Power.VPN {
 		if err := c.off(c.status.Power); err != nil {
 			c.setMessage(err.Error())
-		} else {
-			c.setMessage("")
 		}
 		return
 	}

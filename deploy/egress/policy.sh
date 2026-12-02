@@ -1,7 +1,35 @@
 #!/bin/sh
 set -eu
 mode=${1:?}
-case "$mode" in blocked|vpn|direct) ;; *) exit 2 ;; esac
+ready() {
+    ss -H -lnt | grep -q "$EGRESS_V4:8888 " &&
+        ss -H -lnu | grep -q "$EGRESS_V4:53 "
+}
+
+start_services() {
+    if ! ss -H -lnu | grep -q "$EGRESS_V4:53 "; then
+        dnsmasq --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
+            --listen-address="127.0.0.1,$EGRESS_V4" --server=9.9.9.9 --server=1.1.1.1 --pid-file= &
+        echo $! > /run/dnsmasq.gateway.pid
+    fi
+    if ! ss -H -lnt | grep -q "$EGRESS_V4:8888 "; then
+        tinyproxy -d -c /run/tinyproxy.conf >/dev/null 2>&1 &
+        echo $! > /run/tinyproxy.gateway.pid
+    fi
+    for attempt in $(seq 1 40); do
+        ready && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+case "$mode" in
+    ready) ready; exit ;;
+    repair) start_services; exit ;;
+    admit) nft flush chain inet gateway admission; exit ;;
+    blocked|checking|direct) ;;
+    *) exit 2 ;;
+esac
 
 # Close the packet path in one transaction before changing routes or flushing
 # existing TCP mappings. Only neighbor discovery and local services stay up.
@@ -37,7 +65,7 @@ for service in tinyproxy dnsmasq; do
 done
 conntrack -F >/dev/null 2>&1
 [ "$mode" != blocked ] || exit 0
-if [ "$mode" = vpn ]; then
+if [ "$mode" = checking ]; then
     path=transit0
     hop4=$VPN_GATEWAY_V4
     hop6=$VPN_GATEWAY_V6
@@ -48,6 +76,16 @@ else
 fi
 ip -4 route replace table 120 default via "$hop4" dev "$path"
 ip -6 route replace table 120 default via "$hop6" dev "$path"
+# During verification only the controller can use the candidate proxy. Match
+# the peer's translated addresses before local delivery and IP forwarding.
+if [ "$mode" = checking ]; then
+    nft -f - <<NFT
+add chain inet gateway admission { type filter hook prerouting priority -150; policy accept; }
+add rule inet gateway admission iifname "transit0" ip saddr $TAIL_PEER_V4 drop
+add rule inet gateway admission iifname "transit0" ip6 saddr $TAIL_PEER_V6 meta l4proto != ipv6-icmp drop
+add rule inet gateway admission iifname "transit0" ip6 saddr $TAIL_PEER_V6 icmpv6 type != { nd-neighbor-advert, nd-neighbor-solicit } drop
+NFT
+fi
 # Local addresses are never public exit destinations, including when a proxy
 # client supplies an IP literal. Only DNS and proxy replies go back to peers.
 nft -f - <<NFT
@@ -63,15 +101,4 @@ add rule inet gateway output jump public
 add chain inet gateway nat { type nat hook postrouting priority srcnat; policy accept; }
 add rule inet gateway nat oifname "$path" ct direction original masquerade
 NFT
-dnsmasq --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
-    --listen-address="127.0.0.1,$EGRESS_V4" --server=9.9.9.9 --server=1.1.1.1 --pid-file= &
-echo $! > /run/dnsmasq.gateway.pid
-tinyproxy -d -c /run/tinyproxy.conf >/dev/null 2>&1 &
-echo $! > /run/tinyproxy.gateway.pid
-# A newly forked proxy can take a moment to bind. Acknowledge the mode only
-# after both services can receive the controller's first verification probe.
-for attempt in $(seq 1 40); do
-    if ss -H -lnt | grep -q "$EGRESS_V4:8888 " && ss -H -lnu | grep -q "$EGRESS_V4:53 "; then exit 0; fi
-    sleep 0.05
-done
-exit 1
+start_services

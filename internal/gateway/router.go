@@ -196,11 +196,8 @@ func router(initial *controller, pass string) http.Handler {
 			writeJSONResponse(w, map[string]any{"countries": countries, "servers": rows})
 		})
 		r.Post("/api/power", func(w http.ResponseWriter, q *http.Request) {
-			var in struct {
-				VPN          *bool `json:"vpn"`
-				BlockWhenOff *bool `json:"block_when_off"`
-			}
-			if json.NewDecoder(http.MaxBytesReader(w, q.Body, 1024)).Decode(&in) != nil || in.VPN == nil || in.BlockWhenOff == nil {
+			var in powerUpdate
+			if json.NewDecoder(http.MaxBytesReader(w, q.Body, 1024)).Decode(&in) != nil || (in.VPN == nil && in.BlockWhenOff == nil) {
 				http.Error(w, "Invalid power policy", 400)
 				return
 			}
@@ -210,13 +207,14 @@ func router(initial *controller, pass string) http.Handler {
 				return
 			}
 			defer c.op.Unlock()
-			if err := c.changePower(Power{*in.VPN, *in.BlockWhenOff}); err != nil {
+			p := in.merge(c.status.Power)
+			if err := c.changePower(p); err != nil {
 				c.setMessage(err.Error())
 				http.Error(w, err.Error(), 503)
 				return
 			}
-			c.setMessage("")
-			if *in.VPN {
+			if p.VPN {
+				c.setMessage("")
 				go c.tick(false)
 			}
 			w.WriteHeader(204)

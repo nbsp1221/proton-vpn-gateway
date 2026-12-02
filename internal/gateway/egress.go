@@ -25,6 +25,40 @@ func socketClient(path string) *http.Client {
 	}}
 }
 
+// The controller prepares and tests the candidate proxy before admitting peers.
+// Periodic verification leaves an already verified, healthy path undisturbed.
+func switchMode(active, request string, apply func(string) error) (string, error) {
+	switch request {
+	case "prepare":
+		if (active == "vpn" || active == "checking") && apply("ready") == nil {
+			return active, nil
+		}
+		return "checking", apply("checking")
+	case "vpn":
+		if active != "checking" && active != "vpn" {
+			return active, errors.New("VPN path has not been prepared")
+		}
+		if err := apply("ready"); err != nil {
+			return active, err
+		}
+		if active == "checking" {
+			return "vpn", apply("admit")
+		}
+	case "direct":
+		if active == "direct" {
+			return active, apply("repair")
+		}
+		return "direct", apply("direct")
+	case "blocked":
+		if active != "blocked" {
+			return "blocked", apply("blocked")
+		}
+	default:
+		return active, errors.New("Invalid mode")
+	}
+	return active, nil
+}
+
 // Only the controller UID can change routes. No network listener or host
 // Docker socket is needed for this privileged operation.
 func serveEgress() error {
@@ -54,28 +88,33 @@ func serveEgress() error {
 	mux.HandleFunc("GET /mode", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		io.WriteString(w, active)
+		mode := active
+		if mode == "checking" {
+			mode = "blocked"
+		} else if (mode == "direct" || mode == "vpn") && apply("ready") != nil {
+			mode = "unknown"
+		}
+		io.WriteString(w, mode)
 	})
 	mux.HandleFunc("PUT /mode/{mode}", func(w http.ResponseWriter, r *http.Request) {
 		mode := r.PathValue("mode")
-		if mode != "vpn" && mode != "direct" && mode != "blocked" {
+		if mode != "prepare" && mode != "vpn" && mode != "direct" && mode != "blocked" {
 			http.Error(w, "Invalid mode", 400)
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if mode != active {
-			if err := apply(mode); err != nil {
-				log.Printf("Cannot apply %s: %v", mode, err)
-				active = "unknown"
-				if err = apply("blocked"); err == nil {
-					active = "blocked"
-				}
-				http.Error(w, "Egress switch failed", 503)
-				return
+		next, err := switchMode(active, mode, apply)
+		if err != nil {
+			log.Printf("Cannot apply %s: %v", mode, err)
+			active = "unknown"
+			if apply("blocked") == nil {
+				active = "blocked"
 			}
-			active = mode
+			http.Error(w, "Egress switch failed", 503)
+			return
 		}
+		active = next
 		w.WriteHeader(204)
 	})
 	return (&http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}).Serve(ln)

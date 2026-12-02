@@ -17,7 +17,7 @@ flowchart LR
 
 ## Quick start
 
-Use Linux with Docker Engine 28 or later, Compose v2.36 or later, kernel WireGuard, `/dev/net/tun`, and IPv4 and IPv6 policy routing and nftables support. The stack creates dual-stack Docker bridges and publishes UDP 41642 for Tailscale peer connections. Choose unused [transit subnets and a UDP port](docs/operations.md#settings) if the defaults overlap your network. You also need a Proton VPN account with an eligible dual-stack server and a tailnet where you can register a device and approve exit routes.
+Use Linux with Docker Engine 28 or later, Compose v2.36 or later, kernel WireGuard, `/dev/net/tun`, and macvlan, IPv4 and IPv6 policy routing, and nftables support. The stack creates dual-stack Docker networks and publishes UDP 41642 for Tailscale peer connections. Choose unused [transit subnets and a UDP port](docs/operations.md#settings) if the defaults overlap your network. You also need a Proton VPN account with an eligible dual-stack server and a tailnet where you can register a device and approve exit routes.
 
 ### Start the gateway
 

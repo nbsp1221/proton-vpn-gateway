@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+func TestPowerUpdatesPreserveTheOtherSetting(t *testing.T) {
+	on, off := true, false
+	p := Power{VPN: true}
+	p = (powerUpdate{BlockWhenOff: &on}).merge(p)
+	p = (powerUpdate{VPN: &off}).merge(p)
+	if p.VPN || !p.BlockWhenOff {
+		t.Fatal("turning the VPN off lost the separately saved block preference")
+	}
+	p = (powerUpdate{VPN: &on, BlockWhenOff: &off}).merge(p)
+	if !p.VPN || p.BlockWhenOff {
+		t.Fatal("full policy updates must remain compatible")
+	}
+}
+
 func TestPowerPolicyRequiresExplicitOff(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "power.json")
 	p, err := readPower(path)

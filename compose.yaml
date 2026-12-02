@@ -138,12 +138,15 @@ volumes:
   tailscale-state: {}
 
 networks:
+  # Without a physical parent Docker creates a host-local dummy link.
   direct:
+    driver: macvlan
     internal: true
     enable_ipv6: true
   default:
     enable_ipv6: true
   transit:
+    driver: macvlan
     internal: true
     enable_ipv6: true
     ipam:

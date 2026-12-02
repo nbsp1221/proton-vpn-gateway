@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -49,7 +50,7 @@ func Run(args []string) error {
 		// Close a surviving switch before reading policy after a controller restart.
 		if _, err := os.Stat(switchSocket); err == nil {
 			if err = setEgress("blocked"); err != nil {
-				return err
+				log.Printf("Initial egress block pending: %v", err)
 			}
 		}
 		var c *controller

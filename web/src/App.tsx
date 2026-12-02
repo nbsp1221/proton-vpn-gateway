@@ -163,9 +163,12 @@ function Console() {
           <PowerControl status={status} />
           <Tailnet />
           <Connection status={status} stale={query.isError} />
-          {!status.healthy && !status.verified.startsWith('0001') && !status.message && (
-            <Notice message="The last route check failed. Waiting for a verified connection." />
-          )}
+          {status.power.vpn &&
+            !status.healthy &&
+            !status.verified.startsWith('0001') &&
+            !status.message && (
+              <Notice message="The last route check failed. Waiting for a verified connection." />
+            )}
           {status.power.vpn && !status.healthy && status.verified.startsWith('0001') && (
             <p className="bootstrap-note" role="status">
               Verifying the Proton connection over IPv4 and IPv6.

@@ -14,6 +14,21 @@ type Power struct {
 	BlockWhenOff bool `json:"block_when_off"`
 }
 
+type powerUpdate struct {
+	VPN          *bool `json:"vpn"`
+	BlockWhenOff *bool `json:"block_when_off"`
+}
+
+func (u powerUpdate) merge(p Power) Power {
+	if u.VPN != nil {
+		p.VPN = *u.VPN
+	}
+	if u.BlockWhenOff != nil {
+		p.BlockWhenOff = *u.BlockWhenOff
+	}
+	return p
+}
+
 func readPower(path string) (Power, error) {
 	var p struct {
 		VPN          *bool `json:"vpn"`
@@ -24,7 +39,7 @@ func readPower(path string) (Power, error) {
 		return Power{VPN: true}, nil
 	}
 	if err != nil || p.VPN == nil || p.BlockWhenOff == nil {
-		return Power{VPN: true}, errors.New("Invalid saved VPN policy")
+		return Power{VPN: true, BlockWhenOff: true}, errors.New("Invalid saved VPN policy")
 	}
 	return Power{*p.VPN, *p.BlockWhenOff}, nil
 }
@@ -86,10 +101,18 @@ func (c *controller) off(p Power) error {
 		c.status.Verified = time.Time{}
 	}
 	c.mu.Unlock()
-	return c.tunnel("stopped")
+	if err := c.tunnel("stopped"); err != nil {
+		c.setMessage("Egress policy applied; waiting for Gluetun to stop the tunnel")
+	} else {
+		c.setMessage("")
+	}
+	return nil
 }
 
 func (c *controller) changePower(p Power) error {
+	if err := c.initializeSwitch(); err != nil {
+		return err
+	}
 	if !c.invalidPower && c.status.Power.VPN && p.VPN {
 		if err := writeJSON(state+"/power.json", p); err != nil {
 			return err

@@ -82,7 +82,7 @@ func verify(tries int) (a, b string, err error) {
 		}
 		a, b, err = probe()
 		if err == nil {
-			if err = setEgress("vpn"); err != nil {
+			if err = setEgress("prepare"); err != nil {
 				return
 			}
 			var p4, p6 string
@@ -97,6 +97,7 @@ func verify(tries int) (a, b string, err error) {
 				}
 				continue
 			}
+			err = setEgress("vpn")
 			break
 		}
 	}
