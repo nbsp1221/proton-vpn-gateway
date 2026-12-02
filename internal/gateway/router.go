@@ -207,6 +207,10 @@ func router(initial *controller, pass string) http.Handler {
 				return
 			}
 			defer c.op.Unlock()
+			if in.ExpectedBlockWhenOff != nil && *in.ExpectedBlockWhenOff != c.status.Power.BlockWhenOff {
+				http.Error(w, "The block-when-off setting changed. Review the current setting and try again.", http.StatusConflict)
+				return
+			}
 			p := in.merge(c.status.Power)
 			if err := c.changePower(p); err != nil {
 				c.setMessage(err.Error())

@@ -8,7 +8,8 @@ export function PowerControl({ status }: { status: Status }) {
   const client = useQueryClient();
   const { power, egress } = status;
   const change = useMutation({
-    mutationFn: (next: Partial<Status['power']>) => post('power', next),
+    mutationFn: (next: Partial<Status['power']> & { expected_block_when_off?: boolean }) =>
+      post('power', next),
     onSettled: () => client.invalidateQueries({ queryKey: ['status'] }),
   });
   const label = {
@@ -35,7 +36,16 @@ export function PowerControl({ status }: { status: Status }) {
           ? 'Turning off the VPN blocks exit node and proxy traffic.'
           : 'Turning off the VPN sends exit node and proxy traffic through the server’s internet connection.'}
       </p>
-      <Button disabled={change.isPending} onClick={() => change.mutate({ vpn: !power.vpn })}>
+      <Button
+        disabled={change.isPending}
+        onClick={() =>
+          change.mutate(
+            power.vpn
+              ? { vpn: false, expected_block_when_off: power.block_when_off }
+              : { vpn: true },
+          )
+        }
+      >
         {power.vpn ? 'Turn VPN off' : 'Turn VPN on'}
       </Button>
       {change.isError && <Notice message={change.error.message} />}

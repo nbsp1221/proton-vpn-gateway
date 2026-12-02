@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const invalidPowerMessage = "Saved VPN policy is invalid. Choose an internet connection to recover."
+
 type Policy struct {
 	Country string `json:"country"`
 	Server  string `json:"server"`
@@ -73,7 +75,7 @@ func newController() (*controller, error) {
 	c.status.Power, e = readPower(state + "/power.json")
 	if e != nil {
 		c.invalidPower = true
-		c.status.Message = "Saved VPN policy is invalid. Choose an internet connection to recover."
+		c.status.Message = invalidPowerMessage
 	}
 	c.recoverCommitted = c.status.Power.VPN
 	c.status.Active = r.Node
@@ -248,6 +250,8 @@ func (c *controller) tick(refresh bool) {
 	if c.invalidPower {
 		if err := setEgress("blocked"); err != nil {
 			c.setMessage(err.Error())
+		} else {
+			c.setMessage(invalidPowerMessage)
 		}
 		return
 	}

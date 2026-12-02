@@ -1,9 +1,41 @@
 package gateway
 
 import (
+	"net"
+	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestInvalidPowerMessageAfterSwitchRecovery(t *testing.T) {
+	original := switchSocket
+	switchSocket = filepath.Join(t.TempDir(), "switch.sock")
+	t.Cleanup(func() { switchSocket = original })
+	c := controller{invalidPower: true, needsInitialBlock: true}
+	c.tick(false)
+	if c.status.Message != "Egress switch unavailable" {
+		t.Fatalf("switch outage: %q", c.status.Message)
+	}
+
+	listener, err := net.Listen("unix", switchSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/mode/blocked" {
+			t.Errorf("unexpected switch request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	c.tick(false)
+	if c.needsInitialBlock || !c.invalidPower || c.status.Message != invalidPowerMessage {
+		t.Fatalf("after switch recovery: pending block=%t, invalid policy=%t, message=%q",
+			c.needsInitialBlock, c.invalidPower, c.status.Message)
+	}
+}
 
 func TestFailureRequiresDifferentEndpointInSelectedCountry(t *testing.T) {
 	old := Node{Name: "A", Country: "KR", Endpoint: "192.0.2.1"}

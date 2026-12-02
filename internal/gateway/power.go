@@ -15,8 +15,9 @@ type Power struct {
 }
 
 type powerUpdate struct {
-	VPN          *bool `json:"vpn"`
-	BlockWhenOff *bool `json:"block_when_off"`
+	VPN                  *bool `json:"vpn"`
+	BlockWhenOff         *bool `json:"block_when_off"`
+	ExpectedBlockWhenOff *bool `json:"expected_block_when_off"`
 }
 
 func (u powerUpdate) merge(p Power) Power {

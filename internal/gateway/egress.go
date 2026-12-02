@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const switchSocket = "/run/gateway/switch.sock"
+var switchSocket = "/run/gateway/switch.sock"
 
 func socketClient(path string) *http.Client {
 	return &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{
