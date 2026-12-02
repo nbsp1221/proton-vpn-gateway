@@ -1,12 +1,14 @@
 #!/bin/sh
 set -eu
 
-# Docker owns /etc/resolv.conf on a bridge. Point the exit DNS handler at
-# Gluetun directly, including when the tunnel has not established yet.
+# Docker owns /etc/resolv.conf on a bridge. Send exit-node DNS to the
+# egress resolver so DNS follows the same policy as forwarded traffic.
 printf 'nameserver %s\noptions timeout:2 attempts:2\n' "$TRANSIT_GATEWAY_V4" > /etc/resolv.conf
 
 # Only packets decrypted from peers can enter through tailscale0. Install both
 # the routing policy and its fallback before containerboot accepts any peer.
+ip -4 addr replace 169.254.252.1/30 dev direct0 scope link
+ip -6 addr replace fe80::7076:1/64 dev direct0 nodad
 for family in 4 6; do
     if [ "$family" = 4 ]; then
         gateway=$TRANSIT_GATEWAY_V4
@@ -25,5 +27,10 @@ for family in 4 6; do
     ip -"$family" rule add priority 5100 iif tailscale0 lookup 120
     "$fw" -t mangle -A FORWARD -i tailscale0 ! -o transit0 -j DROP
     "$fw" -t nat -A POSTROUTING -o transit0 -j MASQUERADE
+    # The isolated egress switch selects this next hop only for explicit off.
+    subnet=$(ip -"$family" -o addr show dev direct0 scope global | awk 'NR == 1 {print $4}')
+    test -n "$subnet"
+    "$fw" -t mangle -A FORWARD -i transit0 -o eth0 -j DROP
+    "$fw" -t nat -A POSTROUTING -s "$subnet" -o eth0 -j MASQUERADE
 done
 exec /usr/local/bin/containerboot

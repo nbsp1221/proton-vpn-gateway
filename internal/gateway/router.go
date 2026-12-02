@@ -59,6 +59,7 @@ func router(initial *controller, pass string) http.Handler {
 	})
 	r.Post("/api/session/login", console.login)
 	r.Post("/api/session/logout", console.logout)
+	r.Get("/api/tailnet", tailnetStatus)
 	r.Get("/api/proton", func(w http.ResponseWriter, q *http.Request) {
 		var info struct {
 			Account  string `json:"account"`
@@ -92,7 +93,7 @@ func router(initial *controller, pass string) http.Handler {
 			Code     string `json:"code"`
 			Country  string `json:"country"`
 		}
-		if e := json.NewDecoder(http.MaxBytesReader(w, q.Body, 8192)).Decode(&form); e != nil || strings.TrimSpace(form.Username) == "" || form.Password == "" || (!reconnect && len(form.Country) != 2) {
+		if e := json.NewDecoder(http.MaxBytesReader(w, q.Body, 8192)).Decode(&form); e != nil || strings.TrimSpace(form.Username) == "" || form.Password == "" || (form.Country != "" && len(form.Country) != 2) {
 			http.Error(w, "Enter account, password and a two-letter country code", 400)
 			return
 		}
@@ -162,6 +163,7 @@ func router(initial *controller, pass string) http.Handler {
 				}
 			}
 			c.mu.RUnlock()
+			s.Egress = observedEgress()
 			writeJSONResponse(w, struct {
 				Status
 				ActiveLoad *int `json:"active_load"`
@@ -193,6 +195,32 @@ func router(initial *controller, pass string) http.Handler {
 			sort.Strings(countries)
 			writeJSONResponse(w, map[string]any{"countries": countries, "servers": rows})
 		})
+		r.Post("/api/power", func(w http.ResponseWriter, q *http.Request) {
+			var in struct {
+				VPN          *bool `json:"vpn"`
+				BlockWhenOff *bool `json:"block_when_off"`
+			}
+			if json.NewDecoder(http.MaxBytesReader(w, q.Body, 1024)).Decode(&in) != nil || in.VPN == nil || in.BlockWhenOff == nil {
+				http.Error(w, "Invalid power policy", 400)
+				return
+			}
+			c := current.Load()
+			if !c.op.TryLock() {
+				http.Error(w, "Gateway busy; retry shortly", 409)
+				return
+			}
+			defer c.op.Unlock()
+			if err := c.changePower(Power{*in.VPN, *in.BlockWhenOff}); err != nil {
+				c.setMessage(err.Error())
+				http.Error(w, err.Error(), 503)
+				return
+			}
+			c.setMessage("")
+			if *in.VPN {
+				go c.tick(false)
+			}
+			w.WriteHeader(204)
+		})
 		r.Post("/api/policy", func(w http.ResponseWriter, q *http.Request) {
 			c := current.Load()
 			var p Policy
@@ -205,6 +233,10 @@ func router(initial *controller, pass string) http.Handler {
 				return
 			}
 			defer c.op.Unlock()
+			if c.invalidPower || !c.status.Power.VPN {
+				http.Error(w, "Turn on the VPN before applying a route", 409)
+				return
+			}
 			if _, e := c.choose(p, false); e != nil {
 				http.Error(w, e.Error(), 422)
 				return

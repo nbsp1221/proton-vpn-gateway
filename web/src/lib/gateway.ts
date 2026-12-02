@@ -8,7 +8,15 @@ const serverSchema = v.object({
   endpoint: v.string(),
 });
 
+export const tailnetSchema = v.object({
+  state: v.string(),
+  login_url: v.string(),
+  proxy: v.string(),
+  exit_available: v.boolean(),
+});
 const statusSchema = v.object({
+  power: v.object({ vpn: v.boolean(), block_when_off: v.boolean() }),
+  egress: v.picklist(['vpn', 'direct', 'blocked', 'unknown']),
   active: serverSchema,
   active_load: v.nullable(v.number()),
   policy: v.object({ country: v.string(), server: v.string() }),

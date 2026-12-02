@@ -14,6 +14,8 @@ type Policy struct {
 }
 
 type Status struct {
+	Power    Power     `json:"power"`
+	Egress   string    `json:"egress"`
 	Policy   Policy    `json:"policy"`
 	Active   Node      `json:"active"`
 	IPv4     string    `json:"ipv4"`
@@ -30,6 +32,7 @@ type controller struct {
 	cat              Catalog
 	active           Record
 	status           Status
+	invalidPower     bool
 	recoverCommitted bool
 	cleanupNote      string
 	retryAfter       time.Time
@@ -66,6 +69,12 @@ func newController() (*controller, error) {
 		return nil, e
 	}
 	c.apiKey = string(key)
+	c.status.Power, e = readPower(state + "/power.json")
+	if e != nil {
+		c.invalidPower = true
+		c.status.Message = "Saved VPN policy is invalid. Choose an internet connection to recover."
+	}
+	c.recoverCommitted = c.status.Power.VPN
 	c.status.Active = r.Node
 	c.status.Updated = c.cat.At
 	return c, nil
@@ -148,6 +157,9 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 		}
 		return nil
 	}
+	if e := setEgress("blocked"); e != nil {
+		return e
+	}
 	r, e := issueProfile(n)
 	if e != nil {
 		return e
@@ -171,6 +183,10 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 		e = c.commitPolicy(p)
 	}
 	if e != nil {
+		if closeErr := setEgress("blocked"); closeErr != nil {
+			c.recoverCommitted = true
+			return closeErr
+		}
 		c.bad[n.Endpoint] = time.Now().Add(3 * time.Minute)
 		rollback := c.apply(old)
 		if rollback == nil {
@@ -209,7 +225,29 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 func (c *controller) tick(refresh bool) {
 	c.op.Lock()
 	defer c.op.Unlock()
+	if c.invalidPower {
+		if err := setEgress("blocked"); err != nil {
+			c.setMessage(err.Error())
+		}
+		return
+	}
+	if !c.status.Power.VPN {
+		if err := c.off(c.status.Power); err != nil {
+			c.setMessage(err.Error())
+		} else {
+			c.setMessage("")
+		}
+		return
+	}
 	if c.recoverCommitted {
+		if err := setEgress("blocked"); err != nil {
+			c.setMessage(err.Error())
+			return
+		}
+		if err := c.tunnel("running"); err != nil {
+			c.setMessage(err.Error())
+			return
+		}
 		if err := c.apply(c.active); err != nil {
 			c.setMessage("Retrying committed route: " + err.Error())
 			return
@@ -242,7 +280,7 @@ func (c *controller) tick(refresh bool) {
 	if e != nil && !fault {
 		return
 	}
-	if c.refreshError != "" && !fault {
+	if refresh && c.refreshError != "" && !fault {
 		c.setMessage(c.refreshError)
 		return
 	}
@@ -272,16 +310,6 @@ func (c *controller) tick(refresh bool) {
 }
 
 func (c *controller) loop() {
-	for {
-		c.op.Lock()
-		e := c.apply(c.active)
-		c.op.Unlock()
-		if e == nil {
-			break
-		}
-		c.setMessage(e.Error())
-		time.Sleep(3 * time.Second)
-	}
 	last := time.Time{}
 	for {
 		refresh := time.Since(last) >= c.refresh

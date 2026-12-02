@@ -1,7 +1,7 @@
 import { ArrowRight, Eye, EyeOff, LoaderCircle } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { ApiError, post } from '@/lib/gateway';
 import { Notice } from './Notice';
@@ -24,9 +24,6 @@ export function ProtonAccountForm({
   const [issues, setIssues] = useState<Record<string, string>>({});
 
   function validate(input: HTMLInputElement) {
-    if (input.name === 'country' && !/^[A-Za-z]{2}$/.test(input.value)) {
-      return 'Enter a two-letter country code.';
-    }
     if (input.name === 'username' && !input.value.trim()) {
       return 'Enter your Proton username or email.';
     }
@@ -157,31 +154,6 @@ export function ProtonAccountForm({
               </span>
             )}
           </Field>
-          {!configured && (
-            <Field data-invalid={Boolean(issues.country)}>
-              <FieldLabel htmlFor="initial-country">Initial country</FieldLabel>
-              <Input
-                id="initial-country"
-                aria-invalid={Boolean(issues.country)}
-                aria-errormessage={issues.country ? 'country-error' : undefined}
-                name="country"
-                defaultValue="KR"
-                minLength={2}
-                maxLength={2}
-                pattern="[a-zA-Z]{2}"
-                aria-describedby="country-hint"
-                required
-              />
-              <FieldDescription id="country-hint">
-                Two-letter country code, for example KR, JP or US.
-              </FieldDescription>
-              {issues.country && (
-                <span className="field-error" id="country-error">
-                  {issues.country}
-                </span>
-              )}
-            </Field>
-          )}
           {error && <Notice message={error} />}
           {!window.isSecureContext && (
             <Notice message="Open setup over HTTPS or an SSH tunnel to localhost." />

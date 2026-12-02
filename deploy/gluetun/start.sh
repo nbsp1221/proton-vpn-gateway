@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
-test -s /profiles/wg0.conf
-test -s /profiles/control.toml
+while [ ! -s /profiles/wg0.conf ] || [ ! -s /profiles/control.toml ]; do sleep 1; done
 mkdir -p /gluetun/wireguard /gluetun/auth
 ln -sf /profiles/wg0.conf /gluetun/wireguard/wg0.conf
-ln -sf /profiles/control.toml /gluetun/auth/config.toml
+# Existing profile volumes predate tunnel power control.
+sed 's/"GET \/v1\/vpn\/status"/"GET \/v1\/vpn\/status", "PUT \/v1\/vpn\/status"/' /profiles/control.toml > /gluetun/auth/config.toml.new
+mv -f /gluetun/auth/config.toml.new /gluetun/auth/config.toml
 
 # Gluetun accepts RELATED/ESTABLISHED output. A route change can otherwise send
 # the last segment of an old flow directly through Docker's uplink.

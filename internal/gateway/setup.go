@@ -22,7 +22,7 @@ func initializeCountry(country string) error {
 		return e
 	}
 	for _, n := range cat.Nodes {
-		if n.Country != country {
+		if country != "" && n.Country != country {
 			continue
 		}
 		r, e := issueProfile(n)
@@ -40,7 +40,7 @@ func initializeCountry(country string) error {
 		if _, e = token(state + "/admin"); e != nil {
 			return e
 		}
-		if e = writeJSON(state+"/policy.json", Policy{Country: country}); e != nil {
+		if e = writeJSON(state+"/policy.json", Policy{Country: n.Country}); e != nil {
 			return e
 		}
 		return saveProfile(r)

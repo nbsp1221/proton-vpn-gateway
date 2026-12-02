@@ -16,9 +16,15 @@ func Run(args []string) error {
 	if len(args) > 0 {
 		op = args[0]
 	}
-	if op == "admin-token" {
+	if op == "egress" {
+		return serveEgress()
+	}
+	if op == "access" || op == "admin-token" {
 		b, e := os.ReadFile(state + "/admin")
 		if e == nil {
+			if op == "access" {
+				fmt.Println(env("CONSOLE_URL", "http://127.0.0.1:9180"))
+			}
 			fmt.Println(strings.TrimSpace(string(b)))
 		}
 		return e
@@ -40,6 +46,12 @@ func Run(args []string) error {
 	case "signin":
 		return signin()
 	case "serve":
+		// Close a surviving switch before reading policy after a controller restart.
+		if _, err := os.Stat(switchSocket); err == nil {
+			if err = setEgress("blocked"); err != nil {
+				return err
+			}
+		}
 		var c *controller
 		if _, e := os.Stat(shared + "/wg0.conf"); !errors.Is(e, os.ErrNotExist) {
 			c, e = newController()

@@ -28,10 +28,10 @@ To build the controller locally, set `GATEWAY_IMAGE=proton-vpn-gateway:local` in
 ```sh
 docker compose build web
 docker compose pull gluetun tailscale
-docker compose up -d --pull never web
+docker compose up -d --pull never
 ```
 
-On a fresh install, finish Proton setup before running `docker compose up -d --pull never` to start the network services.
+On a fresh install, use `docker compose exec web gateway access` to open the console and connect both accounts.
 
 For interactive UI development, run `npm run dev` inside `web/` after installing dependencies. Vite forwards API calls to `http://127.0.0.1:9180` by default. Set `GATEWAY_DEV_UPSTREAM` to choose another controller. Route changes in the dev UI affect the connected gateway.
 
