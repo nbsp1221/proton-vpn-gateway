@@ -2,6 +2,12 @@ name: CI
 
 on:
   pull_request:
+    # These files describe releases and are outside the image build context.
+    paths-ignore:
+      - '.changeset/*.md'
+      - CHANGELOG.md
+      - package.json
+      - package-lock.json
   push:
     branches: [main]
   workflow_dispatch:
