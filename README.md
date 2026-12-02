@@ -7,8 +7,9 @@ Route a whole device or a single app through Proton VPN. Select the gateway as a
 ```mermaid
 flowchart LR
     Device["Device using the exit node"] --> TS["Tailscale exit node"]
-    App["App using the HTTP proxy"] -->|tailnet TCP 8888| Proxy["HTTP proxy in Gluetun"]
-    TS --> WG["Gluetun · WireGuard"]
+    App["App using the HTTP proxy"] -->|tailnet TCP 8888| TS
+    TS -->|private bridge| Proxy["HTTP proxy in Gluetun"]
+    TS -->|forwarded IP packets| WG["Gluetun · WireGuard"]
     Proxy --> WG
     UI["Web console"] -.->|selects the server| WG
     WG --> Proton["Selected Proton VPN server"] --> Internet
@@ -16,7 +17,7 @@ flowchart LR
 
 ## Quick start
 
-You need a Linux Docker host with Compose v2.17 or later, kernel WireGuard, `/dev/net/tun`, IPv4 and IPv6 firewall support and an IPv6-enabled Docker bridge. Use a Proton VPN account with an eligible dual-stack server in your chosen country and a tailnet where you can register a device and approve exit routes.
+Use Linux with Docker Engine 28 or later, Compose v2.36 or later, kernel WireGuard, `/dev/net/tun`, and IPv4 and IPv6 policy routing and nftables support. The stack creates dual-stack Docker bridges and publishes UDP 41642 for Tailscale peer connections. Choose unused [transit subnets and a UDP port](docs/operations.md#settings) if the defaults overlap your network. You also need a Proton VPN account with an eligible dual-stack server and a tailnet where you can register a device and approve exit routes.
 
 ### 1. Start the console
 

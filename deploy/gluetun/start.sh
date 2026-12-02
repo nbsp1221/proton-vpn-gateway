@@ -12,6 +12,17 @@ uplink=$(ip -4 route show default | awk 'NR == 1 { print $5 }')
 test -n "$uplink"
 for tool in iptables ip6tables; do
     chain=PVG_UPLINK
+    if [ "$tool" = iptables ]; then
+        family=4
+        peer=$TRANSIT_PEER_V4
+    else
+        family=6
+        peer=$TRANSIT_PEER_V6
+    fi
+    # Keep the return path on the private link even while Gluetun updates routes.
+    ip -"$family" rule add priority 80 to "$peer" lookup main
+    "$tool" -t mangle -A FORWARD -i transit0 ! -o tun0 -j DROP
+    "$tool" -t nat -A POSTROUTING -s "$peer" -o tun0 -j MASQUERADE
     # Replace our chain in one transaction. An interrupted start cannot leave
     # a partial permit list attached on the next container start.
     attach=""
