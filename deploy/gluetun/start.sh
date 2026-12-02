@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+test -s /profiles/wg0.conf
+test -s /profiles/control.toml
+mkdir -p /gluetun/wireguard /gluetun/auth
+ln -sf /profiles/wg0.conf /gluetun/wireguard/wg0.conf
+ln -sf /profiles/control.toml /gluetun/auth/config.toml
+
+# Gluetun accepts RELATED/ESTABLISHED output. A route change can otherwise send
+# the last segment of an old flow directly through Docker's uplink.
+uplink=$(ip -4 route show default | awk 'NR == 1 { print $5 }')
+test -n "$uplink"
+for tool in iptables ip6tables; do
+    chain=PVG_UPLINK
+    # Replace our chain in one transaction. An interrupted start cannot leave
+    # a partial permit list attached on the next container start.
+    attach=""
+    if ! "$tool" -t mangle -C POSTROUTING -o "$uplink" -j "$chain" 2>/dev/null; then
+        attach="-I POSTROUTING 1 -o $uplink -j $chain"
+    fi
+    {
+        echo '*mangle'
+        echo ":$chain - [0:0]"
+        echo "-F $chain"
+        if [ "$tool" = iptables ]; then
+            echo "-A $chain -p udp --dport 51820 -m mark --mark 51820 -j RETURN"
+        else
+            for kind in neighbor-solicitation neighbor-advertisement; do
+                echo "-A $chain -p ipv6-icmp --icmpv6-type $kind -m hl --hl-eq 255 -j RETURN"
+            done
+        fi
+        echo "-A $chain -p tcp -m multiport --sports 8000,8888 -m conntrack --ctdir REPLY --ctstate ESTABLISHED -j RETURN"
+        echo "-A $chain -j DROP"
+        if [ -n "$attach" ]; then echo "$attach"; fi
+        echo COMMIT
+    } | "${tool}-restore" --noflush
+done
+exec /gluetun-entrypoint

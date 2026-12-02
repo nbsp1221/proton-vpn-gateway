@@ -1,0 +1,63 @@
+services:
+  web:
+    image: ${GATEWAY_IMAGE:-ghcr.io/nbsp1221/proton-vpn-gateway:latest}
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${UI_BIND:-127.0.0.1}:${UI_PORT:-9180}:8080"
+    environment:
+      REFRESH_INTERVAL: "${REFRESH_INTERVAL:-5m}"
+    volumes:
+      - controller:/state
+      - profiles:/profiles
+      - proton-session:/session
+    tmpfs:
+      - /run/user/1000:uid=1000,gid=1000,mode=0700
+    security_opt: [no-new-privileges:true]
+
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    volumes:
+      - profiles:/profiles:ro
+      - ./deploy/gluetun/start.sh:/opt/gateway/start.sh:ro
+    entrypoint: ["/bin/sh", "/opt/gateway/start.sh"]
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      HTTPPROXY: "on"
+      FIREWALL_INPUT_PORTS: "8000,8888"
+      DNS_UPSTREAM_IPV6: "on"
+      HEALTH_RESTART_VPN: "off"
+      VERSION_INFORMATION: "off"
+
+  tailscale:
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    restart: unless-stopped
+    network_mode: service:gluetun
+    depends_on:
+      gluetun: {condition: service_healthy, restart: true}
+    environment:
+      TS_HOSTNAME: "${TS_HOSTNAME:-proton-exit}"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_ACCEPT_DNS: "false"
+      TS_EXTRA_ARGS: --advertise-exit-node
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./deploy/tailscale:/config:ro
+      - ./deploy/tailscale/resolv.conf:/etc/resolv.conf:ro
+
+volumes:
+  controller: {}
+  profiles: {}
+  proton-session: {}
+  tailscale-state: {}
+
+networks:
+  default:
+    enable_ipv6: true

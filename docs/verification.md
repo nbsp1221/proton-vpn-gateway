@@ -1,0 +1,23 @@
+# Verify your gateway
+
+Use two tailnet clients so a working exit node cannot mask a misconfigured app proxy. Run the commands from a checkout with `sh` and `curl`. Each command makes an HTTPS request to Cloudflare over IPv4 and another over IPv6, then prints the public addresses Cloudflare sees.
+
+## Check both entry points
+
+1. On the first client, select the gateway as the Tailscale exit node. Run `sh scripts/check-client.sh`. The script bypasses any HTTP proxy set in the environment.
+2. On the second client, disable its exit node. Run `sh scripts/check-client.sh http://proton-exit:8888`, substituting your node name or Tailscale IP.
+3. Compare both pairs with the verified IPv4 and IPv6 addresses in the console. Choose another server, select **Apply route**, wait for verification, and repeat on both clients. Choose servers with distinct exits to observe an address change.
+
+## Exercise failure and recovery
+
+Use a disposable gateway for fault injection. Keep a separate management path to the Docker host. Run fresh requests from both clients at each stage.
+
+| Scenario | What to check |
+| --- | --- |
+| Current endpoint becomes unreachable | In Automatic mode with two distinct eligible entry IPs in the same country, both clients recover on the replacement and match the console. A pinned server stays pinned. |
+| All endpoints become unreachable | Both clients' numeric HTTPS checks fail. A fresh DNS query from the exit-node client using the gateway resolver also fails. Restore connectivity and verify both paths. |
+| DNS upstream is unavailable | Uncached lookups through the gateway resolver fail. Numeric HTTPS can still succeed through the VPN. Repeat after restoring the resolver. |
+| A manual switch fails verification | The console reports the switch failure and rollback outcome. If the previous route verifies, both clients should match it again. |
+| Containers restart | Stop the web service and check both data paths. Restart it. Stop Gluetun and confirm both paths are blocked. Recreate the stack with its original volumes and verify the committed route and Tailscale identity. |
+
+For a leak check, capture the gateway's Docker uplink during the transition. Distinguish encrypted WireGuard transport and local control traffic from direct external connections and inspect the capture's dropped-packet count. A client timeout alone cannot establish that no packets escaped. Keep captures, logs and observed addresses private.
