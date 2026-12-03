@@ -29,7 +29,15 @@ func writeFileAtomic(path string, data []byte) error {
 	if ce != nil {
 		return ce
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func writeJSON(path string, v any) error {

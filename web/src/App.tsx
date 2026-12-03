@@ -3,8 +3,10 @@ import { ArrowLeft, LogOut, RefreshCw, Settings2, ShieldCheck } from 'lucide-rea
 import { useEffect, useState } from 'react';
 import { Connection } from '@/components/Connection';
 import { Notice } from '@/components/Notice';
+import { PowerControl } from '@/components/PowerControl';
 import { ProtonSettings } from '@/components/ProtonSettings';
 import { Routing } from '@/components/Routing';
+import { Tailnet } from '@/components/Tailnet';
 import { Unlock } from '@/components/Unlock';
 import { Button } from '@/components/ui/button';
 import { timestamp } from '@/lib/format';
@@ -135,6 +137,7 @@ function Console() {
       ) : status === null ? (
         <main className="shell">
           <h1>Gateway overview</h1>
+          <Tailnet />
           <section className="panel provider-card">
             <ShieldCheck />
             <h2>Connect Proton VPN</h2>
@@ -157,14 +160,18 @@ function Console() {
               Catalog updated <time>{timestamp(status.updated)}</time>
             </p>
           </div>
+          <PowerControl status={status} />
+          <Tailnet />
           <Connection status={status} stale={query.isError} />
-          {!status.healthy && !status.verified.startsWith('0001') && !status.message && (
-            <Notice message="The last route check failed. Waiting for a verified connection." />
-          )}
-          {!status.healthy && status.verified.startsWith('0001') && (
+          {status.power.vpn &&
+            !status.healthy &&
+            !status.verified.startsWith('0001') &&
+            !status.message && (
+              <Notice message="The last route check failed. Waiting for a verified connection." />
+            )}
+          {status.power.vpn && !status.healthy && status.verified.startsWith('0001') && (
             <p className="bootstrap-note" role="status">
-              Proton account connected. Waiting for Gluetun to verify both IP families. On a fresh
-              installation, start the network services with <code>docker compose up -d</code>.
+              Verifying the Proton connection over IPv4 and IPv6.
             </p>
           )}
           {status.message && (
@@ -172,7 +179,7 @@ function Console() {
               {status.message}
             </p>
           )}
-          <Routing status={status} />
+          {status.power.vpn && <Routing status={status} />}
         </main>
       )}
     </>

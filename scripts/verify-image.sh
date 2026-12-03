@@ -3,8 +3,8 @@ set -euo pipefail
 
 docker compose config --quiet
 sh -n deploy/gluetun/start.sh
-test -f deploy/tailscale/serve.json
-test -f deploy/tailscale/resolv.conf
+sh -n deploy/tailscale/start.sh
+test -s deploy/gluetun/post-rules.txt
 
 image=proton-vpn-gateway:ci
 labels=()

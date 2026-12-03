@@ -2,11 +2,30 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestStaleVPNOffLeavesPolicyUnchanged(t *testing.T) {
+	for _, expectedBlock := range []bool{true, false} {
+		saved := Power{VPN: true, BlockWhenOff: !expectedBlock}
+		c := controller{needsInitialBlock: true, status: Status{Power: saved}}
+		body := fmt.Sprintf(`{"vpn":false,"expected_block_when_off":%t}`, expectedBlock)
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/api/power", strings.NewReader(body))
+		req.Header.Set("Origin", "http://localhost")
+		req.Header.Set("X-Gateway-Request", "1")
+		req.Header.Set("Authorization", "Bearer test-password")
+		w := httptest.NewRecorder()
+		router(&c, "test-password").ServeHTTP(w, req)
+		if w.Code != http.StatusConflict || c.status.Power != saved || !c.needsInitialBlock {
+			t.Fatalf("expected block=%t: status=%d, policy=%+v, pending block=%t",
+				expectedBlock, w.Code, c.status.Power, c.needsInitialBlock)
+		}
+	}
+}
 
 func TestNewGatewaySetup(t *testing.T) {
 	h := router(nil, "test-password")

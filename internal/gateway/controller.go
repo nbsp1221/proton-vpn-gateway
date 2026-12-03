@@ -8,12 +8,16 @@ import (
 	"time"
 )
 
+const invalidPowerMessage = "Saved VPN policy is invalid. Choose an internet connection to recover."
+
 type Policy struct {
 	Country string `json:"country"`
 	Server  string `json:"server"`
 }
 
 type Status struct {
+	Power    Power     `json:"power"`
+	Egress   string    `json:"egress"`
 	Policy   Policy    `json:"policy"`
 	Active   Node      `json:"active"`
 	IPv4     string    `json:"ipv4"`
@@ -25,21 +29,23 @@ type Status struct {
 }
 
 type controller struct {
-	op               sync.Mutex
-	mu               sync.RWMutex
-	cat              Catalog
-	active           Record
-	status           Status
-	recoverCommitted bool
-	cleanupNote      string
-	retryAfter       time.Time
-	retryDelay       time.Duration
-	refreshError     string
-	bad              map[string]time.Time
-	failures         int
-	lastChange       time.Time
-	refresh          time.Duration
-	apiKey           string
+	op                sync.Mutex
+	mu                sync.RWMutex
+	cat               Catalog
+	active            Record
+	status            Status
+	invalidPower      bool
+	needsInitialBlock bool
+	recoverCommitted  bool
+	cleanupNote       string
+	retryAfter        time.Time
+	retryDelay        time.Duration
+	refreshError      string
+	bad               map[string]time.Time
+	failures          int
+	lastChange        time.Time
+	refresh           time.Duration
+	apiKey            string
 }
 
 func newController() (*controller, error) {
@@ -47,7 +53,7 @@ func newController() (*controller, error) {
 	if e != nil {
 		return nil, e
 	}
-	c := &controller{active: r, bad: map[string]time.Time{}, refresh: 5 * time.Minute}
+	c := &controller{needsInitialBlock: true, active: r, bad: map[string]time.Time{}, refresh: 5 * time.Minute}
 	if s := os.Getenv("REFRESH_INTERVAL"); s != "" {
 		v, e := time.ParseDuration(s)
 		if e != nil || v < time.Minute {
@@ -66,6 +72,12 @@ func newController() (*controller, error) {
 		return nil, e
 	}
 	c.apiKey = string(key)
+	c.status.Power, e = readPower(state + "/power.json")
+	if e != nil {
+		c.invalidPower = true
+		c.status.Message = invalidPowerMessage
+	}
+	c.recoverCommitted = c.status.Power.VPN
 	c.status.Active = r.Node
 	c.status.Updated = c.cat.At
 	return c, nil
@@ -121,6 +133,9 @@ func (c *controller) commitPolicy(p Policy) error {
 
 // Callers serialize selection, verification and rollback using op.
 func (c *controller) selectNode(p Policy, manual, fault bool) error {
+	if err := c.initializeSwitch(); err != nil {
+		return err
+	}
 	n, e := c.choose(p, fault)
 	if e != nil {
 		return e
@@ -152,6 +167,9 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 	if e != nil {
 		return e
 	}
+	if e := setEgress("blocked"); e != nil {
+		return e
+	}
 	// On a timeout the settings may already have reached Gluetun.
 	c.mu.Lock()
 	c.status.Message = "Verifying new route"
@@ -171,6 +189,10 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 		e = c.commitPolicy(p)
 	}
 	if e != nil {
+		if closeErr := setEgress("blocked"); closeErr != nil {
+			c.recoverCommitted = true
+			return closeErr
+		}
 		c.bad[n.Endpoint] = time.Now().Add(3 * time.Minute)
 		rollback := c.apply(old)
 		if rollback == nil {
@@ -206,10 +228,48 @@ func (c *controller) selectNode(p Policy, manual, fault bool) error {
 	return nil
 }
 
+// Callers hold op. Keep the management listener available while the switch starts.
+func (c *controller) initializeSwitch() error {
+	if !c.needsInitialBlock {
+		return nil
+	}
+	if err := setEgress("blocked"); err != nil {
+		return err
+	}
+	c.needsInitialBlock = false
+	return nil
+}
+
 func (c *controller) tick(refresh bool) {
 	c.op.Lock()
 	defer c.op.Unlock()
+	if err := c.initializeSwitch(); err != nil {
+		c.setMessage(err.Error())
+		return
+	}
+	if c.invalidPower {
+		if err := setEgress("blocked"); err != nil {
+			c.setMessage(err.Error())
+		} else {
+			c.setMessage(invalidPowerMessage)
+		}
+		return
+	}
+	if !c.status.Power.VPN {
+		if err := c.off(c.status.Power); err != nil {
+			c.setMessage(err.Error())
+		}
+		return
+	}
 	if c.recoverCommitted {
+		if err := setEgress("blocked"); err != nil {
+			c.setMessage(err.Error())
+			return
+		}
+		if err := c.tunnel("running"); err != nil {
+			c.setMessage(err.Error())
+			return
+		}
 		if err := c.apply(c.active); err != nil {
 			c.setMessage("Retrying committed route: " + err.Error())
 			return
@@ -242,7 +302,7 @@ func (c *controller) tick(refresh bool) {
 	if e != nil && !fault {
 		return
 	}
-	if c.refreshError != "" && !fault {
+	if refresh && c.refreshError != "" && !fault {
 		c.setMessage(c.refreshError)
 		return
 	}
@@ -272,16 +332,6 @@ func (c *controller) tick(refresh bool) {
 }
 
 func (c *controller) loop() {
-	for {
-		c.op.Lock()
-		e := c.apply(c.active)
-		c.op.Unlock()
-		if e == nil {
-			break
-		}
-		c.setMessage(e.Error())
-		time.Sleep(3 * time.Second)
-	}
 	last := time.Time{}
 	for {
 		refresh := time.Since(last) >= c.refresh

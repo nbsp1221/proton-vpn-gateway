@@ -41,39 +41,41 @@ export function Connection({ status, stale }: { status: Status; stale: boolean }
   const { active } = status;
   return (
     <div className="overview-grid">
-      <section className="route-hero" aria-labelledby="active-title">
-        <div className="hero-label">
-          <span>
-            <Waypoints size={17} /> Active route
-          </span>
-          <span className="health" data-ok={status.healthy && !stale}>
-            <i />
-            {stale ? 'Status unavailable' : status.healthy ? 'Connected' : 'Unverified'}
-          </span>
-        </div>
-        <div className="hero-main">
-          <div>
-            <h2 id="active-title">{countryName(active.country) || 'Connecting'}</h2>
-            <div className="server-line">
-              <code>{active.name || 'â€”'}</code>
-              {active.city && (
-                <>
-                  <i />
-                  {active.city}
-                </>
-              )}
+      {status.power.vpn && (
+        <section className="route-hero" aria-labelledby="active-title">
+          <div className="hero-label">
+            <span>
+              <Waypoints size={17} /> Active route
+            </span>
+            <span className="health" data-ok={status.healthy && !stale}>
               <i />
-              <span>{status.policy.server ? 'Pinned' : 'Automatic'}</span>
-            </div>
+              {stale ? 'Status unavailable' : status.healthy ? 'Connected' : 'Unverified'}
+            </span>
           </div>
-          <LoadMeter value={status.active_load ?? undefined} />
-        </div>
-        <div className="path-line">
-          <Radio /> Exit / proxy <span />
-          <ShieldCheck /> WireGuard <span />
-          <Globe2 /> Proton VPN
-        </div>
-      </section>
+          <div className="hero-main">
+            <div>
+              <h2 id="active-title">{countryName(active.country) || 'Connecting'}</h2>
+              <div className="server-line">
+                <code>{active.name || 'â€”'}</code>
+                {active.city && (
+                  <>
+                    <i />
+                    {active.city}
+                  </>
+                )}
+                <i />
+                <span>{status.policy.server ? 'Pinned' : 'Automatic'}</span>
+              </div>
+            </div>
+            <LoadMeter value={status.active_load ?? undefined} />
+          </div>
+          <div className="path-line">
+            <Radio /> Exit / proxy <span />
+            <ShieldCheck /> WireGuard <span />
+            <Globe2 /> Proton VPN
+          </div>
+        </section>
+      )}
       <section className="panel addresses">
         <header>
           <div className="tile-icon">

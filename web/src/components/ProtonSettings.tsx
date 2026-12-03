@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { accountSchema, get } from '@/lib/gateway';
 import { Notice } from './Notice';
 import { ProtonAccountForm } from './ProtonAccountForm';
+import { Tailnet } from './Tailnet';
 
 export function ProtonSettings({
   configured,
@@ -22,6 +23,7 @@ export function ProtonSettings({
   return (
     <main className="shell">
       <h1>Settings</h1>
+      <Tailnet />
       <section className="panel provider-card">
         <div className="tile-icon">
           <ShieldCheck />

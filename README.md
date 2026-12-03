@@ -6,50 +6,45 @@ Route a whole device or a single app through Proton VPN. Select the gateway as a
 
 ```mermaid
 flowchart LR
-    Device["Device using the exit node"] --> TS["Tailscale exit node"]
-    App["App using the HTTP proxy"] -->|tailnet TCP 8888| Proxy["HTTP proxy in Gluetun"]
-    TS --> WG["Gluetun · WireGuard"]
-    Proxy --> WG
-    UI["Web console"] -.->|selects the server| WG
-    WG --> Proton["Selected Proton VPN server"] --> Internet
+    Device["Device using the exit node"] --> TS["Tailscale"]
+    App["App using the HTTP proxy"] --> TS
+    TS --> Switch["Egress policy · forwarding, HTTP proxy and DNS"]
+    Switch -->|VPN on| WG["Gluetun · WireGuard"] --> Proton["Proton VPN"]
+    Switch -->|VPN explicitly off| ISP["Server internet connection"]
+    UI["Web console"] -.-> Switch
+    UI -.-> WG
 ```
 
 ## Quick start
 
-You need a Linux Docker host with Compose v2.17 or later, kernel WireGuard, `/dev/net/tun`, IPv4 and IPv6 firewall support and an IPv6-enabled Docker bridge. Use a Proton VPN account with an eligible dual-stack server in your chosen country and a tailnet where you can register a device and approve exit routes.
+Use Linux with Docker Engine 28 or later, Compose v2.36 or later, kernel WireGuard, `/dev/net/tun`, and macvlan, IPv4 and IPv6 policy routing, and nftables support. The stack creates dual-stack Docker networks and publishes UDP 41642 for Tailscale peer connections. Choose unused [transit subnets and a UDP port](docs/operations.md#settings) if the defaults overlap your network. You also need a Proton VPN account with an eligible dual-stack server and a tailnet where you can register a device and approve exit routes.
 
-### 1. Start the console
+### Start the gateway
 
-Run these commands on the Docker host. Keep the checkout together because Compose mounts the gateway startup script and Tailscale configuration from it.
+Clone the release checkout on your Linux host and start all services together. The defaults work without an `.env` file.
 
 ```sh
 git clone https://github.com/nbsp1221/proton-vpn-gateway.git
 cd proton-vpn-gateway
-docker compose pull
-docker compose up -d --no-build web
-docker compose exec web gateway admin-token
+docker compose up -d --no-build
+docker compose exec web gateway access
 ```
 
-Open `http://127.0.0.1:9180` and enter the generated **console access token**. If the host is remote, run this command on your own computer first. Replace `user@linux-host` with your SSH destination and keep the SSH session open.
+The last command prints the console address and the installation's private access token. Open the console and enter the token. For a remote host using the defaults, run the following command on your computer and open `http://127.0.0.1:9180` there.
 
 ```sh
 ssh -N -L 9180:127.0.0.1:9180 user@linux-host
 ```
 
-### 2. Connect Proton VPN
+### Connect your accounts
 
-Open **Settings → Proton VPN → Connect account**. Enter your Proton credentials, your authenticator code if enabled, and an initial country. These credentials authorize server discovery and WireGuard setup. The console access token belongs to your gateway installation.
+Open **Settings**. Follow the Tailscale link to register the gateway in your tailnet. Approve its exit routes in the Tailscale admin console if your tailnet requires approval. Limit access to the exit node and its TCP 8888 proxy to intended clients. [Tailscale exit-node setup](https://tailscale.com/kb/1103/exit-nodes)
 
-### 3. Register the exit node
+Choose **Connect account** in Proton VPN and enter your credentials and authenticator code if needed. The initial route uses the lowest reported load among eligible servers, then keeps that country until you choose another. Either account can be connected first.
 
-After Proton setup finishes, start the network services and read the Tailscale sign-in link on the host.
+### Control internet access
 
-```sh
-docker compose up -d --no-build
-docker compose logs tailscale
-```
-
-Open the link, join your tailnet, and approve the exit node in the Tailscale admin console. Limit exit-node use and access to TCP 8888 to the intended clients. The HTTP proxy relies on your tailnet access controls. [Tailscale exit-node setup](https://tailscale.com/kb/1103/exit-nodes)
+With the VPN on, the gateway only forwards internet traffic after verifying the Proton route. Proton outages block client internet access. Turning the VPN off explicitly uses the server's ordinary internet connection for both the exit and the app proxy. Enable **Block internet when VPN is off** to disconnect both instead. The Tailscale identity and console remain available in all three modes.
 
 ## Choose a route
 
