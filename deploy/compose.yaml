@@ -1,0 +1,164 @@
+x-gateway-image: &gateway-image ghcr.io/nbsp1221/proton-vpn-gateway
+
+services:
+  web:
+    image: *gateway-image
+    restart: unless-stopped
+    ports:
+      - "${UI_BIND:-127.0.0.1}:${UI_PORT:-9180}:8080"
+    environment:
+      CONSOLE_URL: "http://${UI_BIND:-127.0.0.1}:${UI_PORT:-9180}"
+      EGRESS_PROXY: "http://${TRANSIT_IPV4_PREFIX:-172.30.248}.4:8888"
+      REFRESH_INTERVAL: "${REFRESH_INTERVAL:-5m}"
+    volumes:
+      - switch:/run/gateway:ro
+      - ts-socket:/run/tailscale:ro
+      - controller:/state
+      - profiles:/profiles
+      - proton-session:/session
+    tmpfs:
+      - /run/user/1000:uid=1000,gid=1000,mode=0700
+    security_opt: [no-new-privileges:true]
+
+    networks:
+      default: {gw_priority: 1}
+      transit:
+        ipv4_address: "${TRANSIT_IPV4_PREFIX:-172.30.248}.5"
+        ipv6_address: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::5"
+
+  egress:
+    image: *gateway-image
+    restart: unless-stopped
+    init: true
+    user: root
+    cap_add: [NET_ADMIN]
+    entrypoint: ["/bin/sh", "/opt/gateway/egress/start.sh"]
+    environment:
+      EGRESS_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.4"
+      VPN_GATEWAY_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.2"
+      VPN_GATEWAY_V6: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::2"
+      TAIL_PEER_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.3"
+      TAIL_PEER_V6: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::3"
+      WEB_PEER_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.5"
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.forwarding: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+    tmpfs: [/run]
+    volumes: [switch:/run/gateway]
+    networks:
+      direct: {interface_name: direct0}
+      transit:
+        interface_name: transit0
+        ipv4_address: "${TRANSIT_IPV4_PREFIX:-172.30.248}.4"
+        ipv6_address: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::4"
+
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    sysctls: &forwarding
+      net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.forwarding: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+    volumes:
+      - profiles:/profiles:ro
+    configs:
+      - {source: gluetun_start, target: /opt/gateway/start.sh}
+      - {source: gluetun_firewall, target: /iptables/post-rules.txt}
+    entrypoint: ["/bin/sh", "/opt/gateway/start.sh"]
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      HTTPPROXY: "on"
+      FIREWALL_INPUT_PORTS: "8000,8888"
+      DNS_UPSTREAM_IPV6: "on"
+      HEALTH_RESTART_VPN: "off"
+      VERSION_INFORMATION: "off"
+      TRANSIT_PEER_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.4"
+      TRANSIT_PEER_V6: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::4"
+    networks:
+      default: {interface_name: eth0, gw_priority: 1}
+      transit:
+        interface_name: transit0
+        ipv4_address: "${TRANSIT_IPV4_PREFIX:-172.30.248}.2"
+        ipv6_address: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::2"
+
+  tailscale:
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    sysctls:
+      <<: *forwarding
+      net.ipv4.conf.all.src_valid_mark: "1"
+    ports:
+      - "${TS_UDP_PORT:-41642}:${TS_UDP_PORT:-41642}/udp"
+    entrypoint: ["/bin/sh", "/opt/gateway/start.sh"]
+    environment:
+      TS_HOSTNAME: "${TS_HOSTNAME:-proton-exit}"
+      TS_SOCKET: /run/tailscale/tailscaled.sock
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_DEBUG_FIREWALL_MODE: nftables
+      TS_BOOT_TIMEOUT: 15m
+      TS_AUTH_ONCE: "true"
+      TS_ACCEPT_DNS: "false"
+      TS_EXTRA_ARGS: --advertise-exit-node
+      TS_TAILSCALED_EXTRA_ARGS: "--port=${TS_UDP_PORT:-41642}"
+      TS_SERVE_CONFIG: /config/serve.json
+      TRANSIT_GATEWAY_V4: "${TRANSIT_IPV4_PREFIX:-172.30.248}.4"
+      TRANSIT_GATEWAY_V6: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::4"
+    configs:
+      - {source: tailscale_start, target: /opt/gateway/start.sh}
+      - {source: proxy, target: /config/serve.json}
+    dns: ["${TRANSIT_IPV4_PREFIX:-172.30.248}.4"]
+    volumes:
+      - ts-socket:/run/tailscale
+      - tailscale-state:/var/lib/tailscale
+    networks:
+      direct: {interface_name: direct0}
+      default: {interface_name: eth0, gw_priority: 1}
+      transit:
+        interface_name: transit0
+        ipv4_address: "${TRANSIT_IPV4_PREFIX:-172.30.248}.3"
+        ipv6_address: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::3"
+
+configs:
+  gluetun_start:
+    file: ./gluetun/start.sh
+  gluetun_firewall:
+    file: ./gluetun/post-rules.txt
+  tailscale_start:
+    file: ./tailscale/start.sh
+  proxy:
+    content: |
+      {"TCP":{"8888":{"TCPForward":"${TRANSIT_IPV4_PREFIX:-172.30.248}.4:8888"}}}
+
+volumes:
+  switch: {}
+  ts-socket: {}
+  controller: {}
+  profiles: {}
+  proton-session: {}
+  tailscale-state: {}
+
+networks:
+  # Without a physical parent Docker creates a host-local dummy link.
+  direct:
+    driver: macvlan
+    internal: true
+    enable_ipv6: true
+  default:
+    enable_ipv6: true
+  transit:
+    driver: macvlan
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "${TRANSIT_IPV4_PREFIX:-172.30.248}.0/28"
+        - subnet: "${TRANSIT_IPV6_PREFIX:-fd48:7076:6700:1}::/64"

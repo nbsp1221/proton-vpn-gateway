@@ -14,6 +14,12 @@ previous=$(git show HEAD^1:package.json | jq -er .version)
 revision=$(git rev-parse HEAD)
 tag="v$version"
 image="ghcr.io/${GITHUB_REPOSITORY,,}"
+unset GATEWAY_IMAGE
+if ! docker compose --env-file /dev/null -f compose.yaml config --format json |
+  jq -e --arg image "$image:$version" '.services.web.image == $image and .services.egress.image == $image' >/dev/null; then
+  echo "compose.yaml must select $image:$version for both web and egress" >&2
+  exit 1
+fi
 if git show-ref --verify --quiet "refs/tags/$tag"; then
   [[ $(git rev-parse "$tag^{commit}") == "$revision" ]] || { echo "Conflicting tag: $tag" >&2; exit 1; }
 fi
@@ -31,6 +37,7 @@ if [[ $(jq -r .release.isDraft <<< "$release") == true ]]; then
   echo "A draft already exists for $tag" >&2
   exit 1
 fi
+push_image=false
 if docker pull "$image:$version" 2>"$temp/pull.log"; then
   actual=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image:$version")
   [[ $actual == "$revision" ]] || { echo "Conflicting image: $image:$version" >&2; exit 1; }
@@ -53,6 +60,12 @@ else
   fi
   GITHUB_SHA="$revision" bash scripts/verify-image.sh
   docker tag proton-vpn-gateway:ci "$image:$version"
+  push_image=true
+fi
+
+# Exercise the release file's defaults, including when resuming a partial publish.
+bash scripts/verify-install.sh
+if [[ $push_image == true ]]; then
   docker push "$image:$version"
 fi
 
@@ -64,7 +77,16 @@ if [[ $(jq -r '.release == null' <<< "$release") == true ]]; then
   elif [[ -z $latest || $(printf '%s\n' "$tag" "$latest" | sort -V | tail -1) == "$tag" ]]; then
     flags=(--latest)
   fi
-  gh release create "$tag" --target "$revision" --title "$tag" --notes-file "$temp/notes.md" "${flags[@]}"
+  gh release create "$tag" compose.yaml --target "$revision" --title "$tag" --notes-file "$temp/notes.md" "${flags[@]}"
+fi
+
+if ! gh release download "$tag" --pattern compose.yaml --dir "$temp/assets"; then
+  echo "Could not download compose.yaml from $tag to verify the release" >&2
+  exit 1
+fi
+if ! cmp -s compose.yaml "$temp/assets/compose.yaml"; then
+  echo "Release $tag contains a different compose.yaml; inspect the published asset" >&2
+  exit 1
 fi
 
 if [[ $version != *-* ]]; then

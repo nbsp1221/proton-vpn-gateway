@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { post } from '@/lib/gateway';
 import { Notice } from './Notice';
 
-export function PowerControl({ status }: { status: Status }) {
+export function PowerControl({ status, stale }: { status: Status; stale: boolean }) {
   const client = useQueryClient();
   const { power, egress } = status;
   const change = useMutation({
@@ -14,14 +14,14 @@ export function PowerControl({ status }: { status: Status }) {
   });
   const label = {
     direct: 'Server internet connection',
-    vpn: 'Proton VPN',
+    vpn: status.healthy ? 'Proton VPN' : 'Proton route unverified',
     blocked: 'Internet blocked',
     unknown: 'Egress unavailable',
   }[egress];
   return (
     <section className="panel provider-card">
       <h2>Internet connection</h2>
-      <p role="status">{label}</p>
+      <p role="status">{stale ? 'Current internet route unavailable' : label}</p>
       <label>
         <input
           type="checkbox"

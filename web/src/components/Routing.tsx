@@ -10,7 +10,7 @@ import { type Status, catalogSchema, get, post } from '@/lib/gateway';
 import { Notice } from './Notice';
 import { ServerDirectory } from './ServerDirectory';
 
-export function Routing({ status }: { status: Status }) {
+export function Routing({ status, vpnConnected }: { status: Status; vpnConnected: boolean }) {
   const [draft, setDraft] = useState<{
     country: string;
     mode: string;
@@ -166,7 +166,7 @@ export function Routing({ status }: { status: Status }) {
           key={choice.country}
           country={choice.country}
           rows={rows}
-          active={status.active.name}
+          active={vpnConnected ? status.active.name : ''}
           selected={choice.mode === 'pin' ? choice.server : ''}
           disabled={busy}
           loading={catalog.isPending}

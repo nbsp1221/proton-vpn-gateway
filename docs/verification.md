@@ -1,6 +1,6 @@
 # Verify your gateway
 
-Use two tailnet clients so a working exit node cannot mask a misconfigured app proxy. Run the commands from a checkout with `sh` and `curl`. Each command makes an HTTPS request to Cloudflare over IPv4 and another over IPv6, then prints the public addresses Cloudflare sees.
+Use this optional end-to-end check after gateway setup. Two independent clients let you verify the exit node and app proxy separately. Run the commands from a checkout with `sh` and `curl`. Each command makes an HTTPS request to Cloudflare over IPv4 and another over IPv6, then prints the public addresses Cloudflare sees.
 
 ## Check both entry points
 
@@ -18,7 +18,8 @@ Use a disposable gateway for fault injection. Keep a separate management path to
 | All endpoints become unreachable | Both clients' numeric HTTPS checks fail. A fresh DNS query from the exit-node client using the gateway resolver also fails. Restore connectivity and verify both paths. |
 | DNS upstream is unavailable | Uncached lookups through the gateway resolver fail. Numeric HTTPS can still succeed through the VPN. Repeat after restoring the resolver. |
 | A manual switch fails verification | The console reports the switch failure and rollback outcome. If the previous route verifies, both clients should match it again. |
-| Containers restart | Stop the web service and check both data paths. Restart it. Stop Gluetun and confirm both paths are blocked. Recreate the stack with its original volumes and verify the committed route and Tailscale identity. |
+| Containers restart with VPN enabled | Stop the web service and check both data paths. Restart it. Stop Gluetun and confirm both paths are blocked. Recreate the stack with its original volumes and verify the committed route and Tailscale identity. |
+| Gluetun stops while VPN is explicitly off | With blocking disabled, confirm both paths still use the host uplink. With **Block internet when VPN is off** enabled, confirm both paths stay blocked. |
 | Cold boot with a reachable Proton endpoint | Power off a disposable Linux VM with the enrolled stack running. Start it with the same disks. Confirm a new kernel boot ID, automatic container startup, the same tailnet identity and both verified exit addresses from both clients. |
 | Cold boot with Proton unreachable | Before Docker starts, block UDP to all eligible Proton endpoints in the VM's forwarding path. Verify that the block records handshake attempts. Test peer reachability separately from uncached DNS and numeric IPv4/IPv6 HTTPS. Both internet entry points must fail closed. Remove the block and repeat the checks without re-enrolling or restarting the stack. |
 

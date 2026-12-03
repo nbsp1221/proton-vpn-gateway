@@ -79,6 +79,9 @@ function Console() {
     retry: 1,
   });
   const status = query.data;
+  const vpnConnected = Boolean(
+    status?.power.vpn && status.egress === 'vpn' && status.healthy && !query.isError,
+  );
   return (
     <>
       <header className="mast">
@@ -126,6 +129,15 @@ function Console() {
       {query.isError && (
         <div className="shell error-wrap">
           <Notice message={'Gateway status unavailable. ' + query.error.message} />
+          {(!status || settings) && (
+            <Button
+              variant="outline"
+              disabled={query.isFetching}
+              onClick={() => void query.refetch()}
+            >
+              Retry status check
+            </Button>
+          )}
         </div>
       )}
       {status === undefined ? (
@@ -141,14 +153,18 @@ function Console() {
           <section className="panel provider-card">
             <ShieldCheck />
             <h2>Connect Proton VPN</h2>
-            <p>Link your VPN account in Settings to choose the first exit route.</p>
+            <p>
+              {query.isError
+                ? 'The last update showed that Proton VPN needed setup.'
+                : 'Internet access through the gateway is blocked until the first Proton route is verified.'}
+            </p>
             <Button
               onClick={() => {
                 location.hash = 'settings';
               }}
             >
               <Settings2 />
-              Open Settings
+              Set up Proton VPN
             </Button>
           </section>
         </main>
@@ -160,26 +176,30 @@ function Console() {
               Catalog updated <time>{timestamp(status.updated)}</time>
             </p>
           </div>
-          <PowerControl status={status} />
+          <PowerControl status={status} stale={query.isError} />
           <Tailnet />
-          <Connection status={status} stale={query.isError} />
-          {status.power.vpn &&
+          <Connection status={status} stale={query.isError} vpnConnected={vpnConnected} />
+          {!query.isError &&
+            status.power.vpn &&
             !status.healthy &&
             !status.verified.startsWith('0001') &&
             !status.message && (
               <Notice message="The last route check failed. Waiting for a verified connection." />
             )}
-          {status.power.vpn && !status.healthy && status.verified.startsWith('0001') && (
-            <p className="bootstrap-note" role="status">
-              Verifying the Proton connection over IPv4 and IPv6.
-            </p>
-          )}
-          {status.message && (
+          {!query.isError &&
+            status.power.vpn &&
+            !status.healthy &&
+            status.verified.startsWith('0001') && (
+              <p className="bootstrap-note" role="status">
+                Verifying the Proton connection over IPv4 and IPv6.
+              </p>
+            )}
+          {!query.isError && status.message && (
             <p className="bootstrap-note" role="status">
               {status.message}
             </p>
           )}
-          {status.power.vpn && <Routing status={status} />}
+          {status.power.vpn && <Routing status={status} vpnConnected={vpnConnected} />}
         </main>
       )}
     </>

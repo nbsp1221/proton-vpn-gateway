@@ -33,7 +33,12 @@ func initializeCountry(country string) error {
 		if e != nil {
 			return e
 		}
-		auth := fmt.Sprintf("[[roles]]\nname = \"gateway\"\nroutes = [\"PUT /v1/vpn/settings\", \"GET /v1/vpn/status\"]\nauth = \"apikey\"\napikey = \"%s\"\n", t)
+		auth := fmt.Sprintf(`[[roles]]
+name = "gateway"
+routes = ["PUT /v1/vpn/settings", "GET /v1/vpn/status", "PUT /v1/vpn/status"]
+auth = "apikey"
+apikey = "%s"
+`, t)
 		if e = writeFileAtomic(shared+"/control.toml", []byte(auth)); e != nil {
 			return e
 		}

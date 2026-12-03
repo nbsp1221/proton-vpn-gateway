@@ -1,10 +1,16 @@
 #!/bin/sh
 set -eu
-while [ ! -s /profiles/wg0.conf ] || [ ! -s /profiles/control.toml ]; do sleep 1; done
+if [ ! -s /profiles/wg0.conf ] || [ ! -s /profiles/control.toml ]; then
+    echo "Waiting for the first VPN profile. Connect Proton VPN in the web console."
+    while [ ! -s /profiles/wg0.conf ] || [ ! -s /profiles/control.toml ]; do sleep 1; done
+fi
 mkdir -p /gluetun/wireguard /gluetun/auth
 ln -sf /profiles/wg0.conf /gluetun/wireguard/wg0.conf
-# Existing profile volumes predate tunnel power control.
-sed 's/"GET \/v1\/vpn\/status"/"GET \/v1\/vpn\/status", "PUT \/v1\/vpn\/status"/' /profiles/control.toml > /gluetun/auth/config.toml.new
+# Older versions wrote exactly this two-route gateway role to the profile volume.
+awk -v legacy='routes = ["PUT /v1/vpn/settings", "GET /v1/vpn/status"]' '
+    gateway && $0 == legacy { sub(/]$/, ", \"PUT /v1/vpn/status\"]") }
+    { gateway = ($0 == "name = \"gateway\""); print }
+' /profiles/control.toml > /gluetun/auth/config.toml.new
 mv -f /gluetun/auth/config.toml.new /gluetun/auth/config.toml
 
 # Gluetun accepts RELATED/ESTABLISHED output. A route change can otherwise send

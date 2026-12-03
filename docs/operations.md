@@ -12,7 +12,45 @@ Set overrides in `.env` beside `compose.yaml` and recreate the affected services
 | `TRANSIT_IPV6_PREFIX` | `fd48:7076:6700:1` | Four hextets of the transit link's IPv6 ULA prefix (`::/64`). |
 | `UI_BIND` / `UI_PORT` | `127.0.0.1` / `9180` | Published address and port for the console. Browser sign-in requires HTTPS or a loopback origin. |
 | `REFRESH_INTERVAL` | `5m` | Interval between catalog refreshes. Minimum `1m`. |
-| `GATEWAY_IMAGE` | `ghcr.io/nbsp1221/proton-vpn-gateway:latest` | Web controller image. Set a digest to pin a build. |
+| `GATEWAY_IMAGE` | Release version | Image used by the web controller and egress service. Set a digest to pin a build. |
+
+## Connect Caddy
+
+Point your domain at the Caddy instance that should serve the console. Keep the console token private and apply your usual access policy.
+
+**Caddy on the Docker host** can use the default loopback port:
+
+```caddyfile
+vpn.example.com {
+    reverse_proxy 127.0.0.1:9180
+}
+```
+
+**Caddy in Docker** can reach only the web service through its existing proxy network. Save this as `compose.override.yaml` next to the release file, substituting your Caddy network's name. The service keeps its original networks. Use a distinct alias per installation.
+
+```yaml
+services:
+  web:
+    networks:
+      ingress:
+        aliases: [proton-gateway-ui]
+networks:
+  ingress:
+    external: true
+    name: caddy
+```
+
+Reapply the gateway stack, set `reverse_proxy proton-gateway-ui:8080` in the Caddy site block, and reload Caddy. Open the HTTPS domain and unlock the console with the gateway token. Caddy forwards the original Host header by default. Keep the VPN, egress, and tailnet services off the proxy network.
+
+## First-run diagnostics
+
+| What you see | Meaning and next action |
+| --- | --- |
+| Gluetun is unhealthy and logs “Waiting for the first VPN profile” | Open the web console and connect Proton. Client internet access stays blocked until route verification. |
+| Tailscale requests sign-in | Follow the current link in the console. The container waits up to 15 minutes per boot, then retries. Tailnet approval may also be required. |
+| A previously verified VPN route fails verification | With VPN enabled, both client paths are blocked. Check the recovery message and last verification time. |
+| VPN was turned off in the console | Both client paths use the ordinary server connection unless **Block internet when VPN is off** is enabled. With that setting enabled, both paths are blocked. |
+| The console cannot unlock through a proxy | Open the HTTPS site and forward the original Host header. For local access, use the documented loopback SSH forward. |
 
 ## Server selection and recovery
 
@@ -43,7 +81,7 @@ Protect backups like credentials. Removing volumes with `docker compose down -v`
 
 ## Upgrades
 
-Use the Compose files and mounted configuration from the revision you are deploying. Preserve your local `.env` and volumes. Pull and apply the selected images on the host:
+Replace `compose.yaml` with the file from the target release, or check out its Git tag. Preserve the Compose project name, overrides, and volumes. Pull and apply the selected images on the host:
 
 ```sh
 docker compose pull

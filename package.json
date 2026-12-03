@@ -4,9 +4,11 @@
   "private": true,
   "scripts": {
     "changeset": "changeset",
-    "release:version": "changeset version && npm install --package-lock-only --ignore-scripts --no-audit --no-fund"
+    "release:version": "changeset version && npm run compose && npm install --package-lock-only --ignore-scripts --no-audit --no-fund",
+    "compose": "node scripts/render-compose.mjs"
   },
   "devDependencies": {
-    "@changesets/cli": "3.1.0"
+    "@changesets/cli": "3.1.0",
+    "yaml": "2.9.1"
   }
 }

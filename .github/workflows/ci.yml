@@ -6,8 +6,6 @@ on:
     paths-ignore:
       - '.changeset/*.md'
       - CHANGELOG.md
-      - package.json
-      - package-lock.json
   push:
     branches: [main]
   workflow_dispatch:
@@ -28,5 +26,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run compose -- --check
       - name: Verify the gateway image
         run: bash scripts/verify-image.sh
+      - name: Install the release Compose in an empty directory
+        run: GATEWAY_IMAGE=proton-vpn-gateway:ci bash scripts/verify-install.sh
