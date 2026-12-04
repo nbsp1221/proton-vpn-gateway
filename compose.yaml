@@ -1,6 +1,6 @@
 services:
   console:
-    image: ghcr.io/nbsp1221/proton-vpn-gateway:${GATEWAY_VERSION:-0.1.0}
+    image: ghcr.io/nbsp1221/proton-vpn-gateway:${GATEWAY_VERSION:-0.2.0}
     restart: unless-stopped
     init: true
     cap_add:
@@ -36,7 +36,7 @@ services:
         ipv6_address: ${TRANSIT_PREFIX6:-fd48:7076:6700:1}::2
 
   tailscale:
-    image: ghcr.io/nbsp1221/proton-vpn-gateway-tailscale:${GATEWAY_VERSION:-0.1.0}
+    image: ghcr.io/nbsp1221/proton-vpn-gateway-tailscale:${GATEWAY_VERSION:-0.2.0}
     restart: unless-stopped
     hostname: ${TS_HOSTNAME:-vpn-gateway}
     cap_add:
