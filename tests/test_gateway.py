@@ -53,14 +53,25 @@ def test_engine_config_for_vpn_and_direct(monkeypatch: pytest.MonkeyPatch) -> No
     assert vpn_cfg["endpoints"] == [endpoint]
     assert vpn_cfg["route"]["final"] == "proton"
     assert vpn_cfg["dns"]["servers"][0]["detour"] == "proton"
+    proton_dns_rule = {
+        "inbound": "exit",
+        "ip_cidr": ["10.2.0.1/32"],
+        "port": [53],
+        "action": "route",
+        "outbound": "proton",
+    }
+    private_reject_rule = {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"}
+    vpn_rules = vpn_cfg["route"]["rules"]
+    assert proton_dns_rule in vpn_rules
+    assert private_reject_rule in vpn_rules
+    assert vpn_rules.index(proton_dns_rule) < vpn_rules.index(private_reject_rule)
 
     direct_cfg = engine_config(None)
     assert direct_cfg["outbounds"] == [{"type": "direct", "tag": "wan"}]
     assert direct_cfg["route"]["final"] == "wan"
     assert direct_cfg["dns"]["servers"][0]["type"] == "local"
-    assert {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"} in direct_cfg[
-        "route"
-    ]["rules"]
+    assert private_reject_rule in direct_cfg["route"]["rules"]
+    assert all(rule.get("ip_cidr") != ["10.2.0.1/32"] for rule in direct_cfg["route"]["rules"])
 
 
 async def test_guard_uses_configured_transit_interface(monkeypatch: pytest.MonkeyPatch) -> None:

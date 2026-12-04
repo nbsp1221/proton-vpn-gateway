@@ -23,7 +23,14 @@ from proton.vpn.core.refresher.certificate_refresher import generate_backoff_val
 from proton.vpn.session.credentials import VPNPubkeyCredentials
 from proton.vpn.session.servers.types import ServerFeatureEnum as Feature
 
-from proton_vpn_gateway.wireguard import available_peers, issue, refresh_profile, revoke, write_json
+from proton_vpn_gateway.wireguard import (
+    available_peers,
+    issue,
+    refresh_profile,
+    revoke,
+    session_account,
+    write_json,
+)
 
 log = logging.getLogger(__name__)
 
@@ -147,6 +154,22 @@ def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
         else {"type": "local", "tag": "resolver"}
     )
 
+    rules: list[dict[str, Any]] = [
+        {"inbound": "exit-dns", "action": "hijack-dns"},
+        {"inbound": "app", "action": "resolve", "server": "resolver"},
+    ]
+    if vpn:
+        rules.append(
+            {
+                "inbound": "exit",
+                "ip_cidr": ["10.2.0.1/32"],
+                "port": [53],
+                "action": "route",
+                "outbound": tag,
+            }
+        )
+    rules.append({"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"})
+
     config: dict[str, Any] = {
         "log": {"level": "warn"},
         "inbounds": [
@@ -168,11 +191,7 @@ def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
         ],
         "dns": {"servers": [resolver], "final": "resolver"},
         "route": {
-            "rules": [
-                {"inbound": "exit-dns", "action": "hijack-dns"},
-                {"inbound": "app", "action": "resolve", "server": "resolver"},
-                {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"},
-            ],
+            "rules": rules,
             "final": tag,
         },
     }
@@ -451,6 +470,17 @@ class Gateway:
         if not matches:
             raise InvalidPolicy("Unknown or unsupported country or server for this account.")
 
+    @staticmethod
+    def _owns_lease_for_retirement(session: Any, lease: dict[str, Any]) -> bool:
+        current_account = session_account(session)
+        lease_account = lease.get("account")
+        if lease_account and current_account:
+            return lease_account == current_account
+        lease_session = lease.get("session")
+        if lease_session:
+            return lease_session == session.UID
+        return True
+
     async def retire(self, keep: Path | None = None) -> None:
         if keep is None:
             (ROOT / "verified.json").unlink(missing_ok=True)
@@ -461,8 +491,7 @@ class Gateway:
             meta = folder / "lease.json"
             if meta.exists():
                 lease = json.loads(meta.read_text())
-                owner = lease.get("session")
-                if owner and owner != self.holder.session.UID:
+                if not self._owns_lease_for_retirement(self.holder.session, lease):
                     continue
             await revoke(self.holder.session, folder, missing_ok=True)
 

@@ -247,3 +247,43 @@ async def test_verified_profile_is_not_reused_by_another_proton_account(
 
     assert selected == candidate
     issue_mock.assert_awaited_once()
+
+
+async def test_retire_revokes_previous_session_for_same_account_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    same_account = tmp_path / "cert-same-account"
+    same_account.mkdir()
+    g.write_json(
+        same_account / "lease.json",
+        {
+            "name": "JP#1",
+            "expires": time() + 3600,
+            "session": "old-session-uid",
+            "account": "alice@proton.me",
+        },
+    )
+
+    other_account = tmp_path / "cert-other-account"
+    other_account.mkdir()
+    g.write_json(
+        other_account / "lease.json",
+        {
+            "name": "NL#1",
+            "expires": time() + 3600,
+            "session": "bob-session-uid",
+            "account": "bob@proton.me",
+        },
+    )
+
+    session = SimpleNamespace(UID="new-session-uid", AccountName="Alice@Proton.me")
+    gw = g.Gateway(SimpleNamespace(session=session), asyncio.Lock())
+    revoke_mock = AsyncMock()
+    monkeypatch.setattr(g, "revoke", revoke_mock)
+
+    await gw.retire()
+
+    revoke_mock.assert_awaited_once_with(session, same_account, missing_ok=True)

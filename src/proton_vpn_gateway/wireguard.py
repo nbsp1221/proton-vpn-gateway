@@ -28,6 +28,15 @@ def write_json(path: Path, value: Any) -> None:
     temporary.replace(path)
 
 
+def session_account(session: Any) -> str | None:
+    account = getattr(session, "AccountName", None)
+    if isinstance(account, str):
+        normalized = account.strip().lower()
+        if normalized:
+            return normalized
+    return None
+
+
 def certificate_lease(
     issued: dict[str, Any],
     request: dict[str, Any],
@@ -144,6 +153,9 @@ async def issue(
     issued = await session.async_api_request(CERTIFICATES, method="POST", jsondata=request)
     lease = certificate_lease(issued, request, key.proton_fingerprint_from_x25519_pk)
     lease["session"] = scope[0]
+    account = session_account(session)
+    if account:
+        lease["account"] = account
     lease["pending"] = scope
 
     config = {
@@ -210,8 +222,9 @@ async def _recover_legacy_lease(
         "Features": features,
     }
     updated = certificate_lease(found, request, found["ClientKeyFingerprint"])
-    if "session" in lease:
-        updated["session"] = lease["session"]
+    for key_name in ("session", "account"):
+        if key_name in lease:
+            updated[key_name] = lease[key_name]
     return updated
 
 
@@ -233,8 +246,9 @@ async def _renew_existing_lease(
     if updated["expires"] <= lease["expires"]:
         raise ValueError("Proton did not extend the certificate expiry")
 
-    if "session" in lease:
-        updated["session"] = lease["session"]
+    for key_name in ("session", "account"):
+        if key_name in lease:
+            updated[key_name] = lease[key_name]
     return updated
 
 
