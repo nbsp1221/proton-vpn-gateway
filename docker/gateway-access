@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" != "access" ]; then
+    echo "Usage: gateway access" >&2
+    exit 2
+fi
+
+printf '%s\n' "${CONSOLE_URL:-http://127.0.0.1:9180}"
+cat "$HOME/.config/gateway/admin-token"

@@ -1,17 +1,40 @@
-import process from 'node:process';
-import { URL, fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
+// https://vite.dev/config/
 export default defineConfig({
-  server: {
-    host: '127.0.0.1',
-    proxy: {
-      '/api': process.env.GATEWAY_DEV_UPSTREAM || 'http://127.0.0.1:9180',
+  plugins: [react(), tailwindcss()],
+  build: {
+    license: { fileName: 'notices/bundle.md' },
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react-vendor',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: 'ui-vendor',
+              test: /[\\/]node_modules[\\/](@base-ui|lucide-react|input-otp|class-variance-authority|cn)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'i18n-vendor',
+              test: /[\\/]node_modules[\\/](i18next|react-i18next|i18next-browser-languagedetector)[\\/]/,
+              priority: 15,
+            },
+          ],
+        },
+      },
     },
   },
-  plugins: [react(), tailwindcss()],
-  build: { license: { fileName: 'notices/bundle.md' } },
-  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+  resolve: {
+    alias: {
+      '@': resolve(import.meta.dirname, './src'),
+    },
+  },
 });

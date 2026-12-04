@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from proton.vpn.session.servers.types import ServerFeatureEnum as Feature
+
+from proton_vpn_gateway.gateway import InvalidPolicy, Policy, engine_config, routable
+
+
+def test_policy_validate_accepts_valid_modes() -> None:
+    Policy(mode="blocked").validate()
+    Policy(mode="off", block_off=False, proxy=False).validate()
+    Policy(mode="vpn", country="JP").validate()
+    Policy(mode="vpn", country="NL", server="NL#5").validate()
+    Policy(mode="vpn", country="", server="").validate()
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        Policy(mode="unknown"),
+        Policy(mode="vpn", country="JPN"),
+        Policy(mode="vpn", country="12"),
+        Policy(mode="vpn", country="", server="JP#1"),
+    ],
+)
+def test_policy_validate_rejects_invalid_inputs(policy: Policy) -> None:
+    with pytest.raises(InvalidPolicy):
+        policy.validate()
+
+
+def test_routable_requires_ipv6_and_excludes_special_features() -> None:
+    eligible = SimpleNamespace(features=[Feature.IPV6], tier=2)
+    no_ipv6 = SimpleNamespace(features=[], tier=2)
+    secure_core = SimpleNamespace(features=[Feature.IPV6, Feature.SECURE_CORE], tier=2)
+    tor = SimpleNamespace(features=[Feature.IPV6, Feature.TOR], tier=2)
+    free_server = SimpleNamespace(features=[Feature.IPV6], tier=0)
+
+    assert routable(eligible) is True
+    assert routable(no_ipv6) is False
+    assert routable(secure_core) is False
+    assert routable(tor) is False
+    assert routable(free_server) is True
+
+
+def test_engine_config_for_vpn_and_direct(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRANSIT_GATEWAY", "172.30.248.2")
+
+    endpoint = {"type": "wireguard", "tag": "proton"}
+    vpn_cfg = engine_config(endpoint)
+    assert vpn_cfg["endpoints"] == [endpoint]
+    assert vpn_cfg["route"]["final"] == "proton"
+    assert vpn_cfg["dns"]["servers"][0]["detour"] == "proton"
+    proton_dns_rule = {
+        "inbound": "exit",
+        "ip_cidr": ["10.2.0.1/32"],
+        "port": [53],
+        "action": "route",
+        "outbound": "proton",
+    }
+    private_reject_rule = {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"}
+    vpn_rules = vpn_cfg["route"]["rules"]
+    assert proton_dns_rule in vpn_rules
+    assert private_reject_rule in vpn_rules
+    assert vpn_rules.index(proton_dns_rule) < vpn_rules.index(private_reject_rule)
+
+    direct_cfg = engine_config(None)
+    assert direct_cfg["outbounds"] == [{"type": "direct", "tag": "wan"}]
+    assert direct_cfg["route"]["final"] == "wan"
+    assert direct_cfg["dns"]["servers"][0]["type"] == "local"
+    assert private_reject_rule in direct_cfg["route"]["rules"]
+    assert all(rule.get("ip_cidr") != ["10.2.0.1/32"] for rule in direct_cfg["route"]["rules"])
+
+
+async def test_guard_uses_configured_transit_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from proton_vpn_gateway import gateway as g
+
+    run_mock = AsyncMock(return_value="")
+    monkeypatch.setattr(g, "run", run_mock)
+    monkeypatch.setenv("TRANSIT_INTERFACE", "eth1")
+
+    await g.guard(ready=True, proxy=False)
+
+    assert run_mock.await_args is not None
+    stdin = run_mock.await_args.kwargs["stdin"]
+    assert 'iifname "eth1" oifname "sbtun" accept' in stdin
+    assert 'iifname "sbtun" oifname "eth1" accept' in stdin
+
+
+async def test_toggling_block_off_while_vpn_active_preserves_tunnel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+    from proton_vpn_gateway import gateway as g
+
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+
+    gw = g.Gateway(
+        SimpleNamespace(session=SimpleNamespace(logged_in=True, needs_twofa=False)), asyncio.Lock()
+    )
+    gw.policy = g.Policy(mode="vpn", country="JP", proxy=False, block_off=False)
+    gw.process = Mock(returncode=None)
+    gw.phase = "vpn"
+    apply_mock = AsyncMock()
+    monkeypatch.setattr(gw, "apply", apply_mock)
+
+    app = Litestar(route_handlers=gw.routes())
+    async with AsyncTestClient(app=app) as client:
+        response = await client.post(
+            "/api/gateway",
+            json={"mode": "vpn", "country": "JP", "server": "", "proxy": False, "block_off": True},
+        )
+
+    assert response.status_code == 200
+    assert gw.policy.block_off is True
+    apply_mock.assert_not_awaited()
