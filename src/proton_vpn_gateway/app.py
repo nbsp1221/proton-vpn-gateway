@@ -66,13 +66,17 @@ csrf_cookie = "gateway_csrf_" + hashlib.sha256(csrf_secret.encode()).hexdigest()
 def _allowed_hosts(console_url: str) -> list[str]:
     parsed = urlsplit(console_url)
     port = parsed.port or (443 if parsed.scheme == "https" else 9180)
-    candidates = [
+    candidates: list[str] = [
         parsed.netloc,
         f"127.0.0.1:{port}",
         f"localhost:{port}",
         f"[::1]:{port}",
         "127.0.0.1:8080",
     ]
+    if port in (80, 443):
+        if parsed.hostname:
+            candidates.append(parsed.hostname)
+        candidates.extend(("127.0.0.1", "localhost", "[::1]"))
     return list(dict.fromkeys(host for host in candidates if host))
 
 

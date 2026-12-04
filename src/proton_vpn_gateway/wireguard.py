@@ -143,6 +143,7 @@ async def issue(
 
     issued = await session.async_api_request(CERTIFICATES, method="POST", jsondata=request)
     lease = certificate_lease(issued, request, key.proton_fingerprint_from_x25519_pk)
+    lease["session"] = scope[0]
     lease["pending"] = scope
 
     config = {
@@ -208,7 +209,10 @@ async def _recover_legacy_lease(
         "DeviceName": found["DeviceName"],
         "Features": features,
     }
-    return certificate_lease(found, request, found["ClientKeyFingerprint"])
+    updated = certificate_lease(found, request, found["ClientKeyFingerprint"])
+    if "session" in lease:
+        updated["session"] = lease["session"]
+    return updated
 
 
 async def _renew_existing_lease(
@@ -229,6 +233,8 @@ async def _renew_existing_lease(
     if updated["expires"] <= lease["expires"]:
         raise ValueError("Proton did not extend the certificate expiry")
 
+    if "session" in lease:
+        updated["session"] = lease["session"]
     return updated
 
 

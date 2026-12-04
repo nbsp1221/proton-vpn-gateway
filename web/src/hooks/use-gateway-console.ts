@@ -125,6 +125,8 @@ export function useGatewayConsole() {
     } catch (error: unknown) {
       if (isConsoleLockedError(error)) {
         resetLockedState();
+      } else {
+        setTailnet(undefined);
       }
     }
   }, [resetLockedState]);
@@ -158,8 +160,13 @@ export function useGatewayConsole() {
           setTailnet(next);
         }
       } catch (error: unknown) {
-        if (!isAborted() && isConsoleLockedError(error)) {
+        if (isAborted()) {
+          return;
+        }
+        if (isConsoleLockedError(error)) {
           resetLockedState();
+        } else {
+          setTailnet(undefined);
         }
       }
     };

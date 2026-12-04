@@ -219,3 +219,31 @@ async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_rout
 
     await gw.apply(g.Policy(mode="blocked"), save=True)
     assert gw.reviewed_loads_expiration is None
+
+
+async def test_verified_profile_is_not_reused_by_another_proton_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    folder = tmp_path / "cert-account-a"
+    folder.mkdir()
+    g.write_json(
+        folder / "lease.json",
+        {"name": "JP#1", "expires": time() + 3600, "session": "session-a"},
+    )
+    g.write_json(folder / "config.json", {"endpoints": [{"peers": [{"address": "192.0.2.1"}]}]})
+
+    session = SimpleNamespace(UID="session-b")
+    gw = g.Gateway(SimpleNamespace(session=session), asyncio.Lock())
+    gw.policy = g.Policy(mode="vpn", country="JP")
+
+    issue_mock = AsyncMock()
+    monkeypatch.setattr(g, "issue", issue_mock)
+
+    candidate = tmp_path / "cert-account-b"
+    selected = await gw.profile(None, "JP#1", candidate, set())
+
+    assert selected == candidate
+    issue_mock.assert_awaited_once()

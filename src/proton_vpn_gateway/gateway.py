@@ -114,6 +114,7 @@ async def run(*args: str, stdin: str | None = None, timeout: float = 12) -> str:
 
 
 async def guard(ready: bool = False, proxy: bool = False) -> None:
+    transit_if = os.environ.get("TRANSIT_INTERFACE", "transit0")
     rules = [
         "flush chain inet gateway input",
         "flush chain inet gateway forward",
@@ -124,13 +125,13 @@ async def guard(ready: bool = False, proxy: bool = False) -> None:
 
     if not ready:
         rules.append(
-            'add rule inet gateway input iifname "transit0" meta l4proto { udp, tcp } th dport 53 drop'
+            f'add rule inet gateway input iifname "{transit_if}" meta l4proto {{ udp, tcp }} th dport 53 drop'
         )
     else:
         rules.extend(
             [
-                'add rule inet gateway forward iifname "transit0" oifname "sbtun" accept',
-                'add rule inet gateway forward iifname "sbtun" oifname "transit0" accept',
+                f'add rule inet gateway forward iifname "{transit_if}" oifname "sbtun" accept',
+                f'add rule inet gateway forward iifname "sbtun" oifname "{transit_if}" accept',
             ]
         )
 
@@ -170,6 +171,7 @@ def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
             "rules": [
                 {"inbound": "exit-dns", "action": "hijack-dns"},
                 {"inbound": "app", "action": "resolve", "server": "resolver"},
+                {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"},
             ],
             "final": tag,
         },
@@ -456,6 +458,12 @@ class Gateway:
         for folder in ROOT.glob("cert-*"):
             if folder == keep:
                 continue
+            meta = folder / "lease.json"
+            if meta.exists():
+                lease = json.loads(meta.read_text())
+                owner = lease.get("session")
+                if owner and owner != self.holder.session.UID:
+                    continue
             await revoke(self.holder.session, folder, missing_ok=True)
 
     def profile_scope(self, policy: Policy) -> list[str]:
@@ -492,7 +500,16 @@ class Gateway:
                 continue
 
             lease = json.loads(meta.read_text())
-            if lease["name"] != name or lease["expires"] <= time.time():
+            lease_owner = lease.get("session") or (
+                lease["pending"][0]
+                if isinstance(lease.get("pending"), list) and lease["pending"]
+                else None
+            )
+            if (
+                lease_owner != self.holder.session.UID
+                or lease["name"] != name
+                or lease["expires"] <= time.time()
+            ):
                 continue
 
             if excluded:
@@ -895,7 +912,7 @@ class Gateway:
             "message": self.message,
         }
 
-    async def _apply_proxy_only_change(self, data: Policy) -> dict[str, Any]:
+    async def _apply_non_route_change(self, data: Policy) -> dict[str, Any]:
         if self.policy.proxy != data.proxy:
             ready = self._is_engine_running()
             await guard(ready, data.proxy)
@@ -905,8 +922,9 @@ class Gateway:
                 await guard(ready, self.policy.proxy)
                 raise
             self.policy = data
-        elif not POLICY.exists():
+        elif self.policy.block_off != data.block_off or not POLICY.exists():
             write_json(POLICY, asdict(data))
+            self.policy = data
 
         return self.status()
 
@@ -924,8 +942,12 @@ class Gateway:
                     retry_vpn = (
                         data.mode == "vpn" and data == self.policy and not self._is_engine_running()
                     )
-                    if not retry_vpn and replace(self.policy, proxy=data.proxy) == data:
-                        return await self._apply_proxy_only_change(data)
+                    same_route = (
+                        replace(self.policy, proxy=data.proxy, block_off=data.block_off) == data
+                    )
+                    block_off_safe = data.block_off == self.policy.block_off or data.mode != "off"
+                    if not retry_vpn and same_route and block_off_safe:
+                        return await self._apply_non_route_change(data)
 
                     if data.mode == "vpn" and (
                         not self.holder.session.logged_in or self.holder.session.needs_twofa

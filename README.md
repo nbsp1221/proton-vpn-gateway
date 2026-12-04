@@ -4,7 +4,7 @@ Route apps through an HTTP proxy or select a Tailscale exit node for a whole dev
 
 ## Run on Linux
 
-Use a Linux Docker host with `/dev/net/tun` and Docker Compose 2.36 or newer. Place the release's `compose.yaml` in a directory on the host (see [`.env.example`](.env.example) for optional overrides), then run:
+Use a Linux Docker host with `/dev/net/tun`, Docker Engine 28.0 or newer, and Docker Compose 2.36 or newer. Place the release's `compose.yaml` in a directory on the host (see [`.env.example`](.env.example) for optional overrides), then run:
 
 ```sh
 docker compose up -d

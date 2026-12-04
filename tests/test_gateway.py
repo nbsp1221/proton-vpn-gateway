@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -57,3 +58,59 @@ def test_engine_config_for_vpn_and_direct(monkeypatch: pytest.MonkeyPatch) -> No
     assert direct_cfg["outbounds"] == [{"type": "direct", "tag": "wan"}]
     assert direct_cfg["route"]["final"] == "wan"
     assert direct_cfg["dns"]["servers"][0]["type"] == "local"
+    assert {"inbound": ["app", "exit"], "ip_is_private": True, "action": "reject"} in direct_cfg[
+        "route"
+    ]["rules"]
+
+
+async def test_guard_uses_configured_transit_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from proton_vpn_gateway import gateway as g
+
+    run_mock = AsyncMock(return_value="")
+    monkeypatch.setattr(g, "run", run_mock)
+    monkeypatch.setenv("TRANSIT_INTERFACE", "eth1")
+
+    await g.guard(ready=True, proxy=False)
+
+    assert run_mock.await_args is not None
+    stdin = run_mock.await_args.kwargs["stdin"]
+    assert 'iifname "eth1" oifname "sbtun" accept' in stdin
+    assert 'iifname "sbtun" oifname "eth1" accept' in stdin
+
+
+async def test_toggling_block_off_while_vpn_active_preserves_tunnel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+    from proton_vpn_gateway import gateway as g
+
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+
+    gw = g.Gateway(
+        SimpleNamespace(session=SimpleNamespace(logged_in=True, needs_twofa=False)), asyncio.Lock()
+    )
+    gw.policy = g.Policy(mode="vpn", country="JP", proxy=False, block_off=False)
+    gw.process = Mock(returncode=None)
+    gw.phase = "vpn"
+    apply_mock = AsyncMock()
+    monkeypatch.setattr(gw, "apply", apply_mock)
+
+    app = Litestar(route_handlers=gw.routes())
+    async with AsyncTestClient(app=app) as client:
+        response = await client.post(
+            "/api/gateway",
+            json={"mode": "vpn", "country": "JP", "server": "", "proxy": False, "block_off": True},
+        )
+
+    assert response.status_code == 200
+    assert gw.policy.block_off is True
+    apply_mock.assert_not_awaited()

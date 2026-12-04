@@ -22,17 +22,33 @@ from litestar.params import JSONBody
 
 TOKEN_PATH = Path.home() / ".config/gateway/admin-token"
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+_MIN_TOKEN_LENGTH = 32
 
 
 def installation_token() -> str:
     try:
-        return TOKEN_PATH.read_text().strip()
+        token = TOKEN_PATH.read_text().strip()
     except FileNotFoundError:
         token = secrets.token_hex(32)
-        with TOKEN_PATH.open("x") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(token + "\n")
+        temporary = TOKEN_PATH.with_suffix(".tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(token + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, TOKEN_PATH)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         return token
+
+    if len(token) < _MIN_TOKEN_LENGTH:
+        raise ValueError("Console administrator token file is empty or malformed.")
+
+    return token
 
 
 def _is_trusted_origin(request: Request[Any, Any, Any]) -> bool:
@@ -52,6 +68,9 @@ class Unlock:
 
 class ConsoleAuth:
     def __init__(self, token: str) -> None:
+        if not token.strip():
+            raise ValueError("Console administrator token must not be empty.")
+
         self.digest = hashlib.sha256(token.encode()).digest()
         self.cookie = "__Host-pvg-" + self.digest.hex()[:12]
 

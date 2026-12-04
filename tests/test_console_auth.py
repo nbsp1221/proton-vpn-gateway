@@ -88,3 +88,29 @@ def test_allowed_hosts_follows_console_url_port(
     https_hosts = _allowed_hosts("https://vpn.example.com")
     assert "vpn.example.com" in https_hosts
     assert "127.0.0.1:8080" in https_hosts
+
+    http_default_hosts = _allowed_hosts("http://127.0.0.1:80")
+    assert "127.0.0.1" in http_default_hosts
+    assert "localhost" in http_default_hosts
+
+
+def test_installation_token_creates_atomically_and_rejects_empty_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from proton_vpn_gateway import console_auth
+
+    token_path = tmp_path / "admin-token"
+    monkeypatch.setattr(console_auth, "TOKEN_PATH", token_path)
+
+    generated = console_auth.installation_token()
+    assert len(generated) == 64
+    assert console_auth.installation_token() == generated
+    assert not token_path.with_suffix(".tmp").exists()
+
+    token_path.write_text("")
+    with pytest.raises(ValueError, match="empty or malformed"):
+        console_auth.installation_token()
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        ConsoleAuth("   ")

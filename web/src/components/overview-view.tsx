@@ -249,6 +249,7 @@ export function OverviewView({
   const isVpn = gateway.phase === 'vpn';
   const isDirect = gateway.phase === 'direct';
   const isBlocked = gateway.phase === 'blocked';
+  const isVpnRecovery = protonConnected && gateway.policy.mode === 'vpn' && isBlocked;
   const ipv4 = gateway.addresses.find((address) => !address.includes(':')) ?? '';
   const ipv6 = gateway.addresses.find((address) => address.includes(':')) ?? '';
 
@@ -283,6 +284,14 @@ export function OverviewView({
     }
 
     void onApplyPolicy({ ...gateway.policy, mode: isVpn ? 'off' : 'vpn' });
+  }
+
+  function handleTurnVpnOff() {
+    if (!gateway) {
+      return;
+    }
+
+    void onApplyPolicy({ ...gateway.policy, mode: 'off' });
   }
 
   return (
@@ -338,24 +347,32 @@ export function OverviewView({
                 <ArrowRightIcon data-icon="inline-end" />
               </Button>
             ) : (
-              <Button
-                variant={isVpn ? 'outline' : 'default'}
-                disabled={verifying}
-                onClick={handlePrimaryToggle}
-              >
-                {verifying ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <PowerIcon data-icon="inline-start" />
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                {isVpnRecovery && (
+                  <Button variant="outline" disabled={verifying} onClick={handleTurnVpnOff}>
+                    <PowerIcon data-icon="inline-start" />
+                    {t('overview.turnVpnOff')}
+                  </Button>
                 )}
-                {verifying
-                  ? t('overview.verifyingButton')
-                  : isVpn
-                    ? t('overview.turnVpnOff')
-                    : gateway.message
-                      ? t('overview.retryVpn')
-                      : t('overview.connectVpn')}
-              </Button>
+                <Button
+                  variant={isVpn ? 'outline' : 'default'}
+                  disabled={verifying}
+                  onClick={handlePrimaryToggle}
+                >
+                  {verifying ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <PowerIcon data-icon="inline-start" />
+                  )}
+                  {verifying
+                    ? t('overview.verifyingButton')
+                    : isVpn
+                      ? t('overview.turnVpnOff')
+                      : isVpnRecovery || gateway.message
+                        ? t('overview.retryVpn')
+                        : t('overview.connectVpn')}
+                </Button>
+              </div>
             )}
           </CardAction>
         </CardHeader>

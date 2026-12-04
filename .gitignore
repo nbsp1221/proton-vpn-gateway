@@ -9,5 +9,16 @@ run/
 .env.*
 !.env.example
 *.key
+*.pem
 *.pcap
 *.pcapng
+*.log
+*.har
+
+# Local gateway state and credential backups
+profiles/
+proton-session/
+tailscale-state/
+controller/
+control.toml
+wg*.conf

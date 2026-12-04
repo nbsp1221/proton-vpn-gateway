@@ -13,7 +13,7 @@ import {
 import { type FormEvent, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { GatewayStatus, Phase, Policy, TailnetStatus } from '@/api';
-import { tailnetProxyUrl } from '@/api';
+import { consolePortFromLocation, tailnetProxyUrl } from '@/api';
 import { CopyField } from '@/components/copy-field';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
@@ -324,6 +324,9 @@ export function SettingsView({
   const { t } = useTranslation();
   const tailnetIpv4 = tailnet?.addresses.find((address) => !address.includes(':')) ?? '';
   const tailnetIpv6 = tailnet?.addresses.find((address) => address.includes(':')) ?? '';
+  const consolePort = consolePortFromLocation(
+    typeof window === 'undefined' ? undefined : window.location,
+  );
   const proxyPort = gateway?.port ?? 8888;
 
   return (
@@ -482,7 +485,7 @@ export function SettingsView({
               <FieldLabel>{t('settings.sshForwardLabel')}</FieldLabel>
               <CopyField
                 label={t('settings.sshForwardLabel')}
-                value={`ssh -NT -L 127.0.0.1:9180:127.0.0.1:9180 -L 127.0.0.1:${proxyPort}:127.0.0.1:${proxyPort} user@linux-host`}
+                value={`ssh -NT -L 127.0.0.1:${consolePort}:127.0.0.1:${consolePort} -L 127.0.0.1:${proxyPort}:127.0.0.1:${proxyPort} user@linux-host`}
               />
             </Field>
           </FieldGroup>

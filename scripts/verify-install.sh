@@ -56,5 +56,20 @@ jq '.policy + { mode: "off", block_off: false, proxy: true }' gateway.json \
   | jq -e '.phase == "direct"' >/dev/null
 
 curl -fsS --noproxy '' --proxy "$proxy" --max-time 10 https://1.1.1.1 -o /dev/null
+
+# Verify direct-mode proxy rejects private destinations behind the gateway.
+if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 http://127.0.0.1:8080/api/session -o /dev/null; then
+  echo "Direct proxy reached a private destination behind the gateway" >&2
+  exit 1
+fi
+
+# Verify an off-subnet IPv4 packet traverses the transit bridge from tailscale through console.
+docker compose exec -T tailscale sh -eu -c '
+  transit_if=$(ip -4 -o route get "$TRANSIT_GATEWAY" | awk "{ for (i = 1; i <= NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit } }")
+  ip route replace 1.1.1.1/32 via "$TRANSIT_GATEWAY" dev "$transit_if"
+  trap "ip route del 1.1.1.1/32 >/dev/null 2>&1 || true" EXIT
+  nc -z -w 8 1.1.1.1 443
+'
+
 docker compose exec -T tailscale tailscale status --json \
   | jq -e '.BackendState == "NeedsLogin"' >/dev/null

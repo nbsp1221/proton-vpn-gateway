@@ -5,6 +5,30 @@ export function tailnetProxyUrl(ipv4: string): string {
   return `http://${ipv4}:8888`;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+export function consolePortFromLocation(
+  location?: Pick<Location, 'hostname' | 'port' | 'protocol'>,
+): string {
+  if (!location || !LOOPBACK_HOSTS.has(location.hostname.toLowerCase())) {
+    return '9180';
+  }
+
+  if (location.port) {
+    return location.port;
+  }
+
+  if (location.protocol === 'https:') {
+    return '443';
+  }
+
+  if (location.protocol === 'http:') {
+    return '80';
+  }
+
+  return '9180';
+}
+
 export type SessionResponse = {
   phase: Phase;
   csrf_cookie?: string;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { request } from './api';
+import { consolePortFromLocation, request } from './api';
 
 describe('request', () => {
   afterEach(() => {
@@ -55,5 +55,24 @@ describe('request', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(request('session')).rejects.toThrow('Invalid token.');
+  });
+});
+
+describe('consolePortFromLocation', () => {
+  it('uses the active loopback port when configured', () => {
+    expect(
+      consolePortFromLocation({ hostname: '127.0.0.1', port: '19180', protocol: 'http:' }),
+    ).toBe('19180');
+    expect(consolePortFromLocation({ hostname: 'localhost', port: '', protocol: 'http:' })).toBe(
+      '80',
+    );
+    expect(consolePortFromLocation({ hostname: '::1', port: '', protocol: 'https:' })).toBe('443');
+  });
+
+  it('falls back to 9180 for non-loopback or missing locations', () => {
+    expect(
+      consolePortFromLocation({ hostname: 'vpn.example.com', port: '8443', protocol: 'https:' }),
+    ).toBe('9180');
+    expect(consolePortFromLocation()).toBe('9180');
   });
 });
