@@ -3,5 +3,8 @@ import { defineConfig } from 'oxfmt';
 
 export default defineConfig({
   ...config,
-  ignorePatterns: ['dist/**', 'public/notices/**', 'package-lock.json'],
+  ignorePatterns: ['dist/**', 'pnpm-lock.yaml'],
+  sortTailwindcss: {
+    functions: ['cn', 'clsx', 'cva'],
+  },
 });

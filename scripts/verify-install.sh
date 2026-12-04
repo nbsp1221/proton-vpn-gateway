@@ -1,30 +1,60 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source_dir=$(pwd)
-install_dir=$(mktemp -d)
-export COMPOSE_PROJECT_NAME="gateway-install-${install_dir##*.}"
-COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME,,}
-cp compose.yaml "$install_dir/"
-cd "$install_dir"
+# The installer has only the release asset and the two images in its Docker cache.
+temp=$(mktemp -d -t gateway-install-XXXXXXXXXX)
+project=$(basename "$temp" | tr '[:upper:]' '[:lower:]')
+cp compose.yaml "$temp/compose.yaml"
+cd "$temp"
+export COMPOSE_PROJECT_NAME=$project
+
 cleanup() {
   docker compose down --volumes --remove-orphans
-  rm -f compose.yaml
-  rmdir "$install_dir"
+  rm -rf "$temp"
 }
 trap cleanup EXIT
-docker compose up -d --no-build
 
-# Inline configs must arrive unchanged, including shell variable expansions.
-for service in gluetun tailscale; do
-  docker compose exec -T "$service" cat /opt/gateway/start.sh |
-    cmp - "$source_dir/deploy/$service/start.sh"
-done
-docker compose exec -T gluetun cat /iptables/post-rules.txt |
-  cmp - "$source_dir/deploy/gluetun/post-rules.txt"
-docker compose exec -T web python3 - < "$source_dir/scripts/smoke-image.py"
-# A recreate must keep the operator token in its named volume.
-identity=$(docker compose exec -T web gateway admin-token | sha256sum)
-docker compose up -d --no-build --force-recreate web
-docker compose exec -T web python3 - < "$source_dir/scripts/smoke-image.py"
-test "$(docker compose exec -T web gateway admin-token | sha256sum)" = "$identity"
+docker compose up -d --no-build --pull never
+
+base="http://127.0.0.1:${CONSOLE_PORT:-9180}"
+proxy="http://127.0.0.1:${PROXY_PORT:-8888}"
+
+curl --silent --show-error --fail --retry 30 --retry-all-errors --retry-delay 1 \
+  "$base/" -o console.html
+grep -q '<div id="root"' console.html
+
+curl -fsS -c cookies "$base/api/session" > session.json
+jq -e '.phase == "locked"' session.json >/dev/null
+
+csrf=$(awk -v cookie="$(jq -er .csrf_cookie session.json)" '$6 == cookie {print $7}' cookies)
+test -n "$csrf"
+
+headers=(
+  -b cookies
+  -c cookies
+  -H "Origin: $base"
+  -H "x-csrftoken: $csrf"
+  -H 'Content-Type: application/json'
+)
+
+docker compose exec -T console gateway access \
+  | tail -1 \
+  | jq -Rs '{token:rtrimstr("\n")}' \
+  | curl -fsS "${headers[@]}" -d @- "$base/api/session/login" \
+  | jq -e '.unlocked' >/dev/null
+
+curl -fsS -b cookies "$base/api/gateway" > gateway.json
+jq -e '.phase == "blocked" and .policy.proxy == false' gateway.json >/dev/null
+
+if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 https://1.1.1.1 -o /dev/null; then
+  echo "An unconfigured gateway forwarded a proxy request" >&2
+  exit 1
+fi
+
+jq '.policy + { mode: "off", block_off: false, proxy: true }' gateway.json \
+  | curl -fsS "${headers[@]}" -d @- "$base/api/gateway" \
+  | jq -e '.phase == "direct"' >/dev/null
+
+curl -fsS --noproxy '' --proxy "$proxy" --max-time 10 https://1.1.1.1 -o /dev/null
+docker compose exec -T tailscale tailscale status --json \
+  | jq -e '.BackendState == "NeedsLogin"' >/dev/null

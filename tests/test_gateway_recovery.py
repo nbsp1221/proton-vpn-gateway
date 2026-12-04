@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from time import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from proton.session.exceptions import ProtonAPINotReachable
+
+from proton_vpn_gateway import gateway as g
+
+
+async def test_ipv4_fallback_waits_for_the_primary_ipv6_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    ipv6_ready = False
+
+    async def probe(host: str, *options: str) -> str:
+        nonlocal ipv6_ready
+        calls.append(host)
+        if host == "1.1.1.1":
+            raise RuntimeError("TLS EOF")
+        if host == "[2606:4700:4700::1111]":
+            await asyncio.sleep(0)
+            ipv6_ready = True
+        else:
+            assert ipv6_ready
+        return ""
+
+    monkeypatch.setattr(g, "proxy_request", probe)
+    await g.verify(True)
+    assert calls == ["1.1.1.1", "[2606:4700:4700::1111]", "8.8.8.8"]
+
+
+@pytest.mark.parametrize("vpn", [True, False])
+async def test_failed_ipv4_still_blocks_the_route(
+    vpn: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def probe(host: str, *options: str) -> str:
+        if not host.startswith("["):
+            raise TimeoutError
+        return ""
+
+    monkeypatch.setattr(g, "proxy_request", probe)
+    with pytest.raises(RuntimeError, match="HTTPS verification"):
+        await g.verify(vpn)
+
+
+def test_only_last_verified_entitled_profile_can_be_restored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    session = SimpleNamespace(logged_in=True, UID="session-a")
+    gateway = g.Gateway(SimpleNamespace(session=session), asyncio.Lock())
+    policy = g.Policy(mode="vpn", country="JP")
+
+    folder = tmp_path / "cert-verified"
+    folder.mkdir()
+    g.write_json(folder / "lease.json", {"expires": time() + 3600, "name": "JP#1"})
+    g.write_json(folder / "config.json", {"endpoints": [{"peers": [{"address": "192.0.2.1"}]}]})
+
+    assert gateway.last_verified_profile(policy, None, set()) is None
+
+    g.write_json(
+        tmp_path / "verified.json",
+        {
+            "folder": folder.name,
+            "session": session.UID,
+            "country": "JP",
+            "server": "",
+        },
+    )
+
+    assert gateway.last_verified_profile(policy, None, set()) == ("JP#1", folder)
+    assert gateway.last_verified_profile(policy, "JP#2", set()) is None
+    assert gateway.last_verified_profile(replace(policy, country="NL"), None, set()) is None
+    assert gateway.last_verified_profile(replace(policy, server="JP#2"), None, set()) is None
+
+    for failed in ("JP#1", "192.0.2.1"):
+        assert gateway.last_verified_profile(policy, None, {failed}) is None
+
+    session.logged_in = False
+    assert gateway.last_verified_profile(policy, None, set()) is None
+
+    session.logged_in, session.UID = True, "other-session"
+    assert gateway.last_verified_profile(policy, None, set()) is None
+
+    session.UID = "session-a"
+    g.write_json(folder / "lease.json", {"expires": time() - 1, "name": "JP#1"})
+    assert gateway.last_verified_profile(policy, None, set()) is None
+
+
+async def test_manual_request_cannot_use_cached_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+    monkeypatch.setattr(g, "CONFIG", tmp_path / "engine.json")
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+    monkeypatch.setattr(g, "guard", AsyncMock())
+
+    gateway = g.Gateway(None, asyncio.Lock())
+    monkeypatch.setattr(gateway, "choose", AsyncMock(side_effect=ProtonAPINotReachable("offline")))
+
+    with pytest.raises(ProtonAPINotReachable):
+        await gateway.apply(g.Policy(mode="vpn", country="JP"), save=True)
+
+    assert gateway.phase == "blocked"
+    assert not g.CONFIG.exists()
+
+
+async def test_unverified_credential_is_reused_only_within_its_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    gateway = g.Gateway(SimpleNamespace(session=SimpleNamespace(UID="account")), asyncio.Lock())
+    gateway.policy = g.Policy(mode="vpn", country="NL", server="NL#1")
+
+    folder = tmp_path / "cert-pending"
+    folder.mkdir()
+    meta = folder / "lease.json"
+    g.write_json(
+        meta,
+        {"name": "NL#1", "expires": time() + 60, "pending": ["account", "NL", "NL#1"]},
+    )
+
+    candidate = tmp_path / "cert-new"
+    assert await gateway.profile(None, "NL#1", candidate, set()) == folder
+
+    gateway.holder.session.UID = "another-account"
+    revoke = AsyncMock(side_effect=RuntimeError("offline"))
+    monkeypatch.setattr(g, "revoke", revoke)
+
+    await gateway.discard_pending(keep_name="NL#1")
+
+    assert not meta.exists()
+    revoke.assert_awaited_once_with(gateway.holder.session, folder, missing_ok=True)
+
+
+async def test_cold_automatic_profile_is_retried_before_selecting_an_alternative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    gateway = g.Gateway(SimpleNamespace(session=SimpleNamespace(UID="owner")), asyncio.Lock())
+    gateway.policy = g.Policy(mode="vpn", country="NL")
+    servers = [
+        SimpleNamespace(
+            name=n,
+            features=[g.Feature.IPV6],
+            exit_country="NL",
+            physical_servers=[SimpleNamespace(enabled=True, entry_ip=ip)],
+        )
+        for n, ip in [("NL#1", "192.0.2.1"), ("NL#2", "192.0.2.2")]
+    ]
+    catalog = SimpleNamespace(
+        user_tier=2,
+        get_available_servers=lambda *_: servers,
+        get_fastest_server=lambda eligible: list(eligible)[-1],
+    )
+
+    monkeypatch.setattr(gateway, "catalog", AsyncMock(return_value=catalog))
+    monkeypatch.setattr(gateway, "stop", AsyncMock())
+
+    cold = tmp_path / "cert-cold"
+    cold.mkdir()
+    g.write_json(
+        cold / "lease.json",
+        {"name": "NL#1", "expires": time() + 60, "pending": gateway.profile_scope(gateway.policy)},
+    )
+
+    await gateway._cleanup_failed_apply(cold, "NL#1", "192.0.2.1", connectivity_failed=True)
+    assert not gateway.failed_targets
+    assert (await gateway.choose(gateway.policy, recovering=True))[1] == "NL#1"
+
+    unused = tmp_path / "cert-unused"
+    assert await gateway.profile(catalog, "NL#1", unused, set()) == cold
+
+    await gateway._cleanup_failed_apply(unused, "NL#1", "192.0.2.1", connectivity_failed=True)
+    assert gateway.failed_targets == {"NL#1", "192.0.2.1"}
+    assert (await gateway.choose(gateway.policy, recovering=True, excluded=gateway.failed_targets))[
+        1
+    ] == "NL#2"
+
+
+async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+    monkeypatch.setattr(g, "guard", AsyncMock())
+    monkeypatch.setattr(g, "verify", AsyncMock())
+
+    gw = g.Gateway(None, asyncio.Lock())
+    gw.policy = g.Policy(mode="vpn", country="NL")
+    gw.reviewed_loads_expiration = 123
+
+    monkeypatch.setattr(gw, "stop", AsyncMock())
+    monkeypatch.setattr(gw, "_start_engine", AsyncMock())
+    monkeypatch.setattr(gw, "fetch_addresses", AsyncMock())
+    endpoint = {"peers": [{"address": "192.0.2.1"}]}
+    monkeypatch.setattr(
+        gw, "_resolve_vpn_profile", AsyncMock(return_value=("NL#1", None, endpoint))
+    )
+
+    await gw.apply(gw.policy, recovering=True)
+    assert gw.address_task is not None
+    await gw.address_task
+    assert gw.reviewed_loads_expiration == 123
+
+    await gw.apply(g.Policy(mode="blocked"), save=True)
+    assert gw.reviewed_loads_expiration is None

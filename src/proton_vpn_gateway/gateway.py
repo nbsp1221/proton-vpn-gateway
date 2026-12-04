@@ -1,0 +1,955 @@
+"""Apply one saved egress policy to the app proxy and forwarded exit traffic."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import time
+import uuid
+from collections.abc import Collection
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from litestar import get, post
+from litestar.exceptions import HTTPException
+from litestar.handlers import HTTPRouteHandler
+from litestar.params import JSONBody
+from proton.session.exceptions import ProtonAPIError, ProtonAPINotAvailable, ProtonAPINotReachable
+from proton.vpn.core.refresher.certificate_refresher import generate_backoff_value
+from proton.vpn.session.credentials import VPNPubkeyCredentials
+from proton.vpn.session.servers.types import ServerFeatureEnum as Feature
+
+from proton_vpn_gateway.wireguard import available_peers, issue, refresh_profile, revoke, write_json
+
+log = logging.getLogger(__name__)
+
+ROOT = Path.home() / ".config" / "gateway"
+POLICY = ROOT / "policy.json"
+CONFIG = ROOT / "sing-box.json"
+
+IFF_UP = 0x1  # Linux <linux/if.h>
+HEALTH_INTERVAL = 60
+ENGINE_STOP_TIMEOUT = 10  # sing-box CLI FatalStopTimeout
+_TUN_READY_ATTEMPTS = 50
+_TUN_READY_INTERVAL = 0.1
+_OVERLOAD_THRESHOLD = 91
+_REBALANCE_MAX_LOAD = 90
+
+
+class InvalidPolicy(ValueError):
+    """The requested settings cannot identify a supported route."""
+
+
+@dataclass
+class Policy:
+    mode: str = "blocked"
+    country: str = ""
+    server: str = ""
+    proxy: bool = False
+    block_off: bool = False
+
+    def validate(self) -> None:
+        if self.mode not in ("blocked", "vpn", "off"):
+            raise InvalidPolicy("Unknown connection mode.")
+
+        if type(self.proxy) is not bool or type(self.block_off) is not bool:
+            raise InvalidPolicy("Invalid proxy or VPN-off setting.")
+
+        if not isinstance(self.country, str) or not isinstance(self.server, str):
+            raise InvalidPolicy("Invalid route selection.")
+
+        if (
+            self.mode == "vpn"
+            and self.country
+            and not (self.country.isascii() and len(self.country) == 2 and self.country.isalpha())
+        ):
+            raise InvalidPolicy("Invalid country.")
+
+        if self.mode == "vpn" and self.server and not self.country:
+            raise InvalidPolicy("Choose a country for the pinned server.")
+
+
+def routable(server: Any) -> bool:
+    return (
+        Feature.IPV6 in server.features
+        and Feature.SECURE_CORE not in server.features
+        and Feature.TOR not in server.features
+    )
+
+
+async def run(*args: str, stdin: str | None = None, timeout: float = 12) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        out, err = await asyncio.wait_for(
+            proc.communicate(stdin.encode() if stdin else None),
+            timeout,
+        )
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise
+
+    if proc.returncode:
+        # Commands receive file paths and fixed probe URLs, never a credential argument.
+        log.warning(
+            "%s exited %d: %s",
+            args[0],
+            proc.returncode,
+            err.decode(errors="replace")[:240],
+        )
+        raise RuntimeError(f"{args[0]} failed.")
+
+    return out.decode()
+
+
+async def guard(ready: bool = False, proxy: bool = False) -> None:
+    rules = [
+        "flush chain inet gateway input",
+        "flush chain inet gateway forward",
+    ]
+
+    if not proxy or not ready:
+        rules.append('add rule inet gateway input iifname != "lo" tcp dport 8888 drop')
+
+    if not ready:
+        rules.append(
+            'add rule inet gateway input iifname "transit0" meta l4proto { udp, tcp } th dport 53 drop'
+        )
+    else:
+        rules.extend(
+            [
+                'add rule inet gateway forward iifname "transit0" oifname "sbtun" accept',
+                'add rule inet gateway forward iifname "sbtun" oifname "transit0" accept',
+            ]
+        )
+
+    await run("nft", "-f", "-", stdin="\n".join(rules) + "\n")
+
+
+def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
+    vpn = endpoint is not None
+    tag = "proton" if vpn else "wan"
+    resolver = (
+        {"type": "udp", "tag": "resolver", "server": "10.2.0.1", "detour": tag}
+        if vpn
+        else {"type": "local", "tag": "resolver"}
+    )
+
+    config: dict[str, Any] = {
+        "log": {"level": "warn"},
+        "inbounds": [
+            {"type": "http", "tag": "app", "listen": "0.0.0.0", "listen_port": 8888},
+            {
+                "type": "direct",
+                "tag": "exit-dns",
+                "listen": os.environ["TRANSIT_GATEWAY"],
+                "listen_port": 53,
+            },
+            {
+                "type": "tun",
+                "tag": "exit",
+                "interface_name": "sbtun",
+                "auto_route": False,
+                "stack": "system",
+                "address": ["172.29.255.1/30", "fd69:3:1::1/126"],
+            },
+        ],
+        "dns": {"servers": [resolver], "final": "resolver"},
+        "route": {
+            "rules": [
+                {"inbound": "exit-dns", "action": "hijack-dns"},
+                {"inbound": "app", "action": "resolve", "server": "resolver"},
+            ],
+            "final": tag,
+        },
+    }
+
+    if vpn:
+        config["endpoints"] = [endpoint]
+    else:
+        config["outbounds"] = [{"type": "direct", "tag": "wan"}]
+
+    return config
+
+
+async def proxy_request(host: str, *options: str) -> str:
+    return await run(
+        "setpriv",
+        "--no-new-privs",
+        "--inh-caps=-all",
+        "--ambient-caps=-all",
+        "curl",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        "8",
+        "--noproxy",
+        "",
+        "--proxy",
+        "http://127.0.0.1:8888",
+        *options,
+        "https://" + host,
+    )
+
+
+async def public_address(family: int) -> str:
+    async def address(host: str) -> str:
+        ip = ipaddress.ip_address((await proxy_request(host)).strip())
+        if ip.version != family or not ip.is_global:
+            raise ValueError("Unexpected exit address.")
+        return str(ip)
+
+    try:
+        return await address(f"api{family}.ipify.org")
+    except (RuntimeError, TimeoutError, ValueError):
+        return await address(f"ipv{family}.icanhazip.com")
+
+
+async def verify(vpn: bool) -> None:
+    async def reachable(host: str) -> bool:
+        try:
+            await proxy_request(host, "--head", "--output", "/dev/null")
+        except (RuntimeError, TimeoutError):
+            return False
+        return True
+
+    targets = [("1.1.1.1", "8.8.8.8")]
+    if vpn:
+        targets.append(("[2606:4700:4700::1111]", "[2001:4860:4860::8888]"))
+
+    # Finish the primary round before spending either family's fallback on a new tunnel.
+    primary = await asyncio.gather(*(reachable(host) for host, _ in targets))
+    fallbacks = [backup for (_, backup), ok in zip(targets, primary, strict=True) if not ok]
+    if not all(await asyncio.gather(*(reachable(host) for host in fallbacks))):
+        raise RuntimeError("The route did not pass HTTPS verification.")
+
+
+class Gateway:
+    def __init__(self, holder: Any, lock: asyncio.Lock) -> None:
+        self.holder = holder
+        self.lock = lock
+        self.policy = Policy()
+
+        self.process: asyncio.subprocess.Process | None = None
+        self.phase = "blocked"
+        self.message = ""
+        self.name = ""
+        self.ips: list[str] = []
+
+        self.address_task: asyncio.Task[None] | None = None
+        self.monitor: asyncio.Task[None] | None = None
+        self.failed_targets: set[str] = set()
+        self.reviewed_loads_expiration: float | None = None
+        self.next_health: float = 0
+        self.recovery_delay: float = 0
+        self.policy_changed = asyncio.Event()
+
+        self.active_profile: Path | None = None
+        self.entry_ip: str | None = None
+        self.expiry_timer: asyncio.TimerHandle | None = None
+        self.refresh_at: float | None = None
+        self.failed_refresh_attempts = 0
+
+    def _is_engine_running(self) -> bool:
+        return self.process is not None and self.process.returncode is None
+
+    def _is_policy_blocked(self, policy: Policy) -> bool:
+        return policy.mode == "blocked" or (policy.mode == "off" and policy.block_off)
+
+    def schedule_certificate(self, lease: dict[str, Any]) -> None:
+        if self.expiry_timer:
+            self.expiry_timer.cancel()
+
+        process = self.process
+        assert process is not None
+
+        def expire() -> None:
+            # An outstanding health check or Proton request must not extend the tunnel lifetime.
+            if process.returncode is None:
+                process.kill()
+
+        self.expiry_timer = asyncio.get_running_loop().call_later(
+            max(0, lease["expires"] - time.time()),
+            expire,
+        )
+        self.refresh_at = lease.get("refresh", 0)
+        self.failed_refresh_attempts = 0
+
+    async def refresh_certificate(self) -> None:
+        folder = self.active_profile
+        assert folder is not None
+
+        # Only a successful renewal or an SDK-retryable error schedules another attempt.
+        self.refresh_at = None
+
+        try:
+            current_lease = json.loads((folder / "lease.json").read_text())
+            lease = await refresh_profile(self.holder.session, folder, current_lease)
+        except (ProtonAPIError, ProtonAPINotAvailable, ProtonAPINotReachable) as error:
+            if isinstance(error, ProtonAPIError) and error.http_code in (401, 403):
+                (ROOT / "verified.json").unlink(missing_ok=True)
+                await self.stop()
+                raise
+            if isinstance(error, ProtonAPIError) and error.http_code != 429:
+                raise
+
+            delay = min(
+                generate_backoff_value(self.failed_refresh_attempts),
+                VPNPubkeyCredentials.get_refresh_interval_in_seconds(),
+            )
+            self.failed_refresh_attempts += 1
+            self.refresh_at = time.time() + delay
+            log.warning("Certificate refresh pending: %s", type(error).__name__)
+        else:
+            self.schedule_certificate(lease)
+
+    async def fetch_addresses(self, vpn: bool) -> None:
+        families = (4, 6) if vpn else (4,)
+        results = await asyncio.gather(
+            *(public_address(family) for family in families),
+            return_exceptions=True,
+        )
+        self.ips = [result for result in results if isinstance(result, str)]
+
+    async def stop(self) -> None:
+        try:
+            await guard()
+        finally:
+            if self.address_task:
+                self.address_task.cancel()
+                await asyncio.gather(self.address_task, return_exceptions=True)
+                self.address_task = None
+
+            if self.expiry_timer:
+                self.expiry_timer.cancel()
+                self.expiry_timer = None
+            self.refresh_at = None
+
+            if self.process and self.process.returncode is None:
+                self.process.terminate()
+                try:
+                    await asyncio.wait_for(self.process.wait(), ENGINE_STOP_TIMEOUT)
+                except TimeoutError:
+                    self.process.kill()
+                    await self.process.wait()
+
+            self.process = None
+            self.active_profile = None
+            self.entry_ip = None
+            self.phase, self.name, self.ips = "blocked", "", []
+            CONFIG.unlink(missing_ok=True)
+
+    async def catalog(self) -> Any:
+        session = self.holder.session
+        if not session.logged_in or session.needs_twofa:
+            raise ValueError("Sign in to Proton first.")
+
+        if not session.vpn_account:
+            await session.fetch_session_data()
+
+        catalog = session.server_list
+        if catalog is None or catalog.expired:
+            catalog = await session.fetch_server_list()
+        if catalog.loads_expired:
+            catalog = await session.update_server_loads()
+
+        return catalog
+
+    def remember_failure(self, name: str, entry_ip: str | None) -> None:
+        self.failed_targets = {target for target in (name, entry_ip) if target}
+
+    def select_server(
+        self,
+        catalog: Any,
+        policy: Policy,
+        *,
+        overloaded: Any = None,
+        excluded: Collection[str] = frozenset(),
+    ) -> Any:
+        eligible = [
+            server
+            for server in catalog.get_available_servers(catalog, catalog.user_tier)
+            if (not policy.country or server.exit_country == policy.country) and routable(server)
+        ]
+
+        if policy.server:
+            return next((server for server in eligible if server.name == policy.server), None)
+
+        if overloaded is not None:
+            eligible = [
+                server
+                for server in eligible
+                if server.load is not None
+                and server.load <= _REBALANCE_MAX_LOAD
+                and server.score < overloaded.score
+            ]
+
+        return catalog.get_fastest_server(
+            server
+            for server in eligible
+            if server.name not in excluded and (not excluded or available_peers(server, excluded))
+        )
+
+    async def choose(
+        self,
+        policy: Policy,
+        *,
+        excluded: Collection[str] = frozenset(),
+        recovering: bool = False,
+    ) -> tuple[Any, str]:
+        catalog = await self.catalog()
+        self.failed_targets = set()
+
+        if recovering and not policy.server and not excluded:
+            for meta in ROOT.glob("cert-*/lease.json"):
+                lease = json.loads(meta.read_text())
+                if (
+                    lease.get("pending") != self.profile_scope(policy)
+                    or lease["expires"] <= time.time()
+                ):
+                    continue
+                # A new key can pass IPv6 before its IPv4 path is ready.
+                if self.select_server(catalog, replace(policy, server=lease["name"])) is not None:
+                    return catalog, lease["name"]
+
+        selected = self.select_server(catalog, policy, excluded=excluded)
+        if selected is None:
+            raise RuntimeError("No server is currently available for this selection.")
+
+        return catalog, selected.name
+
+    async def validate_selection(self, policy: Policy) -> None:
+        if not policy.country:
+            return
+
+        catalog = self.holder.session.server_list
+        if catalog is None or catalog.expired:
+            catalog = await self.catalog()
+
+        # A known offline server is a valid target. A typo must not stop a live route.
+        matches = any(
+            server.exit_country == policy.country
+            and (not policy.server or server.name == policy.server)
+            and server.tier <= catalog.user_tier
+            and routable(server)
+            for server in catalog
+        )
+        if not matches:
+            raise InvalidPolicy("Unknown or unsupported country or server for this account.")
+
+    async def retire(self, keep: Path | None = None) -> None:
+        if keep is None:
+            (ROOT / "verified.json").unlink(missing_ok=True)
+
+        for folder in ROOT.glob("cert-*"):
+            if folder == keep:
+                continue
+            await revoke(self.holder.session, folder, missing_ok=True)
+
+    def profile_scope(self, policy: Policy) -> list[str]:
+        return [self.holder.session.UID, policy.country, policy.server]
+
+    async def discard_pending(self, keep_name: str | None = None) -> None:
+        for meta in ROOT.glob("cert-*/lease.json"):
+            lease = json.loads(meta.read_text())
+            if "pending" not in lease or (
+                keep_name == lease["name"] and lease["pending"] == self.profile_scope(self.policy)
+            ):
+                continue
+
+            # Remove permission to reuse even if Proton cannot revoke the key yet.
+            meta.unlink()
+            try:
+                await revoke(self.holder.session, meta.parent, missing_ok=True)
+            except Exception as error:
+                log.warning("Candidate cleanup pending: %s", type(error).__name__)
+
+    async def profile(
+        self,
+        catalog: Any,
+        name: str,
+        candidate: Path,
+        excluded: Collection[str],
+    ) -> Path:
+        await self.discard_pending(keep_name=name)
+
+        saved = None
+        for directory in ROOT.glob("cert-*"):
+            meta = directory / "lease.json"
+            if not meta.exists():
+                continue
+
+            lease = json.loads(meta.read_text())
+            if lease["name"] != name or lease["expires"] <= time.time():
+                continue
+
+            if excluded:
+                config = json.loads((directory / "config.json").read_text())
+                if config["endpoints"][0]["peers"][0]["address"] in excluded:
+                    continue
+
+            if "pending" in lease:
+                return directory
+            saved = directory
+
+        if saved:
+            return saved
+
+        await issue(
+            self.holder.session,
+            candidate,
+            name,
+            catalog,
+            scope=self.profile_scope(self.policy),
+            excluded=excluded,
+        )
+        return candidate
+
+    def last_verified_profile(
+        self,
+        policy: Policy,
+        selected: str | None,
+        excluded: Collection[str],
+    ) -> tuple[str, Path] | None:
+        session = self.holder.session
+        marker = ROOT / "verified.json"
+        if not marker.exists() or not session.logged_in or not session.UID:
+            return None
+
+        record = json.loads(marker.read_text())
+        if (record["session"], record["country"], record["server"]) != (
+            session.UID,
+            policy.country,
+            policy.server,
+        ):
+            return None
+
+        folder = ROOT / record["folder"]
+        if folder.parent != ROOT or not folder.name.startswith("cert-"):
+            return None
+
+        lease = json.loads((folder / "lease.json").read_text())
+        name: str = lease["name"]
+        if lease["expires"] <= time.time() or name in excluded:
+            return None
+        if (selected and name != selected) or (policy.server and name != policy.server):
+            return None
+
+        config = json.loads((folder / "config.json").read_text())
+        if config["endpoints"][0]["peers"][0]["address"] in excluded:
+            return None
+
+        return name, folder
+
+    async def _prepare_policy(self, policy: Policy, *, save: bool) -> bool:
+        policy.validate()
+
+        if save:
+            self.recovery_delay = 0
+            self.policy_changed.set()
+            self.failed_targets.clear()
+
+        # Close existing connections before changing or persisting permission to go direct.
+        await self.stop()
+
+        if save:
+            route_changed = (policy.mode, policy.country, policy.server) != (
+                self.policy.mode,
+                self.policy.country,
+                self.policy.server,
+            )
+            if route_changed:
+                self.reviewed_loads_expiration = None
+                (ROOT / "verified.json").unlink(missing_ok=True)
+                await self.discard_pending()
+            write_json(POLICY, asdict(policy))
+
+        self.policy = policy
+        self.message = ""
+        return not self._is_policy_blocked(policy)
+
+    async def _resolve_vpn_profile(
+        self,
+        policy: Policy,
+        candidate: Path,
+        *,
+        selection: tuple[Any, str] | None,
+        recovering: bool,
+    ) -> tuple[str, Path, dict[str, Any]]:
+        selected = ""
+        excluded: set[str] = self.failed_targets if recovering and not policy.server else set()
+
+        try:
+            catalog, selected = selection or await self.choose(
+                policy, excluded=excluded, recovering=recovering
+            )
+            if not policy.country:
+                policy.country = catalog.get_by_name(selected).exit_country
+                write_json(POLICY, asdict(policy))
+            folder = await self.profile(catalog, selected, candidate, excluded)
+        except (ProtonAPINotReachable, ProtonAPIError) as exc:
+            if isinstance(exc, ProtonAPIError):
+                if exc.http_code in (401, 403):
+                    (ROOT / "verified.json").unlink(missing_ok=True)
+                if exc.http_code not in (500, 502, 503, 504):
+                    raise
+
+            cached = self.last_verified_profile(policy, selected, excluded) if recovering else None
+            if not cached:
+                raise
+            selected, folder = cached
+
+        endpoint: dict[str, Any] = json.loads((folder / "config.json").read_text())["endpoints"][0]
+        return selected, folder, endpoint
+
+    async def _start_engine(self, endpoint: dict[str, Any] | None) -> None:
+        write_json(CONFIG, engine_config(endpoint))
+        await run("sing-box", "check", "-c", str(CONFIG))
+
+        self.process = await asyncio.create_subprocess_exec("sing-box", "run", "-c", str(CONFIG))
+
+        flags = Path("/sys/class/net/sbtun/flags")
+        for _ in range(_TUN_READY_ATTEMPTS):
+            if self.process.returncode is not None:
+                raise RuntimeError("sing-box could not start.")
+
+            try:
+                if int(flags.read_text(), 16) & IFF_UP:
+                    break
+            except FileNotFoundError:
+                pass
+
+            await asyncio.sleep(_TUN_READY_INTERVAL)
+        else:
+            raise RuntimeError("Tunnel interface did not come up.")
+
+        for family in ("-4", "-6"):
+            await run("ip", family, "route", "replace", "default", "dev", "sbtun", "table", "124")
+
+    def _record_verified_profile(
+        self,
+        folder: Path,
+        policy: Policy,
+        lease: dict[str, Any],
+    ) -> None:
+        write_json(
+            ROOT / "verified.json",
+            {
+                "folder": folder.name,
+                "session": self.holder.session.UID,
+                "country": policy.country,
+                "server": policy.server,
+            },
+        )
+
+        if "pending" in lease:
+            del lease["pending"]
+            write_json(folder / "lease.json", lease)
+
+    async def _cleanup_failed_apply(
+        self,
+        candidate: Path | None,
+        selected: str,
+        entry_ip: str | None,
+        *,
+        connectivity_failed: bool,
+    ) -> None:
+        await self.stop()
+
+        if not connectivity_failed and candidate and (candidate / "revoke.json").exists():
+            try:
+                await revoke(self.holder.session, candidate, missing_ok=True)
+            except Exception as error:
+                log.warning("Candidate certificate cleanup pending: %s", type(error).__name__)
+
+        fresh_key_probe_failed = (
+            connectivity_failed and candidate and (candidate / "lease.json").is_file()
+        )
+        if selected and not fresh_key_probe_failed:
+            self.remember_failure(selected, entry_ip)
+
+    async def apply(
+        self,
+        policy: Policy,
+        *,
+        save: bool = False,
+        selection: tuple[Any, str] | None = None,
+        recovering: bool = False,
+    ) -> None:
+        if not await self._prepare_policy(policy, save=save):
+            return
+
+        selected = ""
+        candidate: Path | None = None
+        folder: Path | None = None
+        entry_ip: str | None = None
+        connectivity_failed = False
+        failure_message = "Could not prepare the Proton connection. Client traffic is blocked."
+
+        try:
+            endpoint: dict[str, Any] | None = None
+            if policy.mode == "vpn":
+                candidate = ROOT / ("cert-" + uuid.uuid4().hex)
+                selected, folder, endpoint = await self._resolve_vpn_profile(
+                    policy,
+                    candidate,
+                    selection=selection,
+                    recovering=recovering,
+                )
+
+            failure_message = "Could not start the route. Client traffic is blocked."
+            await self._start_engine(endpoint)
+
+            if endpoint:
+                entry_ip = endpoint["peers"][0]["address"]
+
+            try:
+                await verify(endpoint is not None)
+            except (RuntimeError, TimeoutError):
+                connectivity_failed = True
+                failure_message = "Route verification failed. Client traffic is blocked."
+                raise
+
+            lease: dict[str, Any] | None = None
+            if folder:
+                lease = json.loads((folder / "lease.json").read_text())
+                if lease["expires"] <= time.time():
+                    raise RuntimeError("VPN certificate expired during verification.")
+                self.schedule_certificate(lease)
+
+            await guard(True, policy.proxy)
+
+            if folder and lease is not None:
+                self._record_verified_profile(folder, policy, lease)
+
+            self.phase = "vpn" if endpoint else "direct"
+            self.next_health = time.monotonic() + HEALTH_INTERVAL
+            self.name = selected
+            self.active_profile = folder
+            self.address_task = asyncio.create_task(self.fetch_addresses(endpoint is not None))
+            self.entry_ip = entry_ip
+        except Exception as error:
+            log.warning(
+                "%s (%s, HTTP %s)",
+                failure_message,
+                type(error).__name__,
+                getattr(error, "http_code", None),
+            )
+            await self._cleanup_failed_apply(
+                candidate,
+                selected,
+                entry_ip,
+                connectivity_failed=connectivity_failed,
+            )
+            self.message = failure_message
+            raise
+
+        if folder:
+            try:
+                await self.retire(keep=folder)
+            except Exception as error:
+                # Keep the verified route running if Proton cannot process revocation.
+                log.warning("Previous certificate cleanup pending: %s", type(error).__name__)
+
+    async def check_health(self) -> bool:
+        vpn = self.policy.mode == "vpn"
+
+        try:
+            await verify(vpn)
+            return True
+        except Exception:
+            self.phase = "blocked"
+            self.message = "Checking the route again. Client traffic is blocked."
+
+        try:
+            await guard()
+            await verify(vpn)
+            await guard(True, self.policy.proxy)
+        except Exception:
+            if self.name:
+                self.remember_failure(self.name, self.entry_ip)
+            await self.stop()
+            self.message = "Health check failed. Client traffic is blocked."
+            return False
+
+        self.phase, self.message = ("vpn" if vpn else "direct"), ""
+        return True
+
+    def _next_watch_delay(self) -> float:
+        if not self._is_engine_running():
+            return self.recovery_delay or 30
+
+        delay = max(0.0, self.next_health - time.monotonic())
+        if self.refresh_at is not None:
+            delay = min(delay, max(0.0, self.refresh_at - time.time()))
+        return delay
+
+    async def _maybe_rebalance_overloaded_server(self) -> None:
+        if self.policy.mode != "vpn" or self.policy.server:
+            return
+
+        catalog = await self.catalog()
+        if self.reviewed_loads_expiration == catalog.loads_expiration_time:
+            return
+        self.reviewed_loads_expiration = catalog.loads_expiration_time
+
+        current = next((server for server in catalog if server.name == self.name), None)
+        if not current or current.load is None or current.load < _OVERLOAD_THRESHOLD:
+            return
+
+        target = self.select_server(catalog, self.policy, overloaded=current)
+        if target:
+            await self.apply(self.policy, selection=(catalog, target.name))
+
+    async def _run_watch_cycle(self) -> None:
+        if self._is_policy_blocked(self.policy):
+            return
+
+        if not self._is_engine_running():
+            try:
+                await self.apply(self.policy, recovering=True)
+            except Exception:
+                if self.policy.mode == "vpn":
+                    self.recovery_delay = min(2 * self.recovery_delay, 600) or 30
+                raise
+            self.recovery_delay = 0
+            return
+
+        if self.active_profile:
+            lease = json.loads((self.active_profile / "lease.json").read_text())
+            if lease["expires"] <= time.time():
+                await self.stop()
+                return
+
+        if self.refresh_at is not None and time.time() >= self.refresh_at:
+            await self.refresh_certificate()
+
+        if time.monotonic() < self.next_health:
+            return
+
+        healthy = await self.check_health()
+        self.next_health = time.monotonic() + HEALTH_INTERVAL
+        if not healthy:
+            return
+
+        await self._maybe_rebalance_overloaded_server()
+
+    async def watch(self) -> None:
+        while True:
+            delay = self._next_watch_delay()
+            self.policy_changed.clear()
+
+            try:
+                await asyncio.wait_for(self.policy_changed.wait(), delay)
+                continue
+            except TimeoutError:
+                pass
+
+            async with self.lock:
+                try:
+                    await self._run_watch_cycle()
+                except Exception as error:
+                    log.warning("Gateway recovery: %s", type(error).__name__)
+
+    async def startup(self) -> None:
+        ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        try:
+            if POLICY.exists():
+                await self.apply(Policy(**json.loads(POLICY.read_text())), recovering=True)
+        except Exception:
+            self.message = "Saved policy could not be applied. Client traffic is blocked."
+
+        self.monitor = asyncio.create_task(self.watch())
+
+    async def shutdown(self) -> None:
+        if self.monitor:
+            self.monitor.cancel()
+            await asyncio.gather(self.monitor, return_exceptions=True)
+
+        await self.stop()
+
+    def status(self) -> dict[str, Any]:
+        live = self._is_engine_running()
+        ready = live and self.phase != "blocked"
+
+        return {
+            "policy": asdict(self.policy),
+            "configured": POLICY.exists(),
+            "phase": self.phase if live else "blocked",
+            "server": self.name if ready else "",
+            "addresses": self.ips if ready else [],
+            "port": int(os.environ.get("PROXY_PORT", "8888")),
+            "message": self.message,
+        }
+
+    async def _apply_proxy_only_change(self, data: Policy) -> dict[str, Any]:
+        if self.policy.proxy != data.proxy:
+            ready = self._is_engine_running()
+            await guard(ready, data.proxy)
+            try:
+                write_json(POLICY, asdict(data))
+            except OSError:
+                await guard(ready, self.policy.proxy)
+                raise
+            self.policy = data
+        elif not POLICY.exists():
+            write_json(POLICY, asdict(data))
+
+        return self.status()
+
+    def routes(self) -> list[HTTPRouteHandler]:
+        @get("/api/gateway")
+        async def status() -> dict[str, Any]:
+            return self.status()
+
+        @post("/api/gateway", status_code=200)
+        async def change(data: JSONBody[Policy]) -> dict[str, Any]:
+            async with self.lock:
+                try:
+                    data.validate()
+
+                    retry_vpn = (
+                        data.mode == "vpn" and data == self.policy and not self._is_engine_running()
+                    )
+                    if not retry_vpn and replace(self.policy, proxy=data.proxy) == data:
+                        return await self._apply_proxy_only_change(data)
+
+                    if data.mode == "vpn" and (
+                        not self.holder.session.logged_in or self.holder.session.needs_twofa
+                    ):
+                        raise HTTPException(
+                            status_code=401,
+                            detail="Sign in to Proton to connect a VPN route.",
+                        )
+
+                    if data.mode == "vpn":
+                        await self.validate_selection(data)
+
+                    await self.apply(data, save=True)
+                except HTTPException:
+                    raise
+                except InvalidPolicy as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=self.message or "Could not apply settings.",
+                        extra={"source": "gateway-status"} if self.message else None,
+                    ) from exc
+
+                return self.status()
+
+        return [status, change]

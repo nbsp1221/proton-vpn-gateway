@@ -1,6 +1,0 @@
-iptables -A FORWARD -i transit0 -o tun0 -j ACCEPT
-iptables -A FORWARD -i tun0 -o transit0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip6tables -A FORWARD -i transit0 -o tun0 -j ACCEPT
-ip6tables -A FORWARD -i tun0 -o transit0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip6tables -A INPUT -i transit0 -p ipv6-icmp --icmpv6-type neighbor-solicitation -m hl --hl-eq 255 -j ACCEPT
-ip6tables -A INPUT -i transit0 -p ipv6-icmp --icmpv6-type neighbor-advertisement -m hl --hl-eq 255 -j ACCEPT
