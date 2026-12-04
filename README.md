@@ -1,19 +1,125 @@
-# Proton VPN Gateway
+<div align="center">
 
-Route apps through an HTTP proxy or select a Tailscale exit node for a whole device. Both use the connection chosen in the web console (English / 한국어, Light / Dark). The default is blocked until an operator applies a connection.
+<img src="docs/images/logo.svg" width="84" height="84" alt="Proton VPN Gateway logo" />
 
-## Run on Linux
+<h1>Proton VPN Gateway</h1>
 
-Use a Linux Docker host with `/dev/net/tun`, Docker Engine 28.0 or newer, and Docker Compose 2.36 or newer. Place the release's `compose.yaml` in a directory on the host (see [`.env.example`](.env.example) for optional overrides), then run:
+<p><strong>Self-hosted Proton VPN gateway for a Tailscale exit node and an HTTP proxy, managed from a clean web console.</strong></p>
+
+<p>
+  <strong>English</strong> · <a href="README.ko.md">한국어</a>
+</p>
+
+<p>
+  <a href="https://github.com/nbsp1221/proton-vpn-gateway/releases/latest"><img src="https://img.shields.io/github/v/release/nbsp1221/proton-vpn-gateway?style=flat-square&color=10b981" alt="Latest release" /></a>
+  <a href="https://github.com/nbsp1221/proton-vpn-gateway/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nbsp1221/proton-vpn-gateway/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
+  <a href="https://github.com/nbsp1221/proton-vpn-gateway/pkgs/container/proton-vpn-gateway"><img src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-27272a?style=flat-square&logo=docker&logoColor=white" alt="Multi-arch GHCR images" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/nbsp1221/proton-vpn-gateway?style=flat-square&color=3f3f46" alt="License GPL-3.0" /></a>
+</p>
+
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#operation">Operation</a> ·
+  <a href="#development">Development</a>
+</p>
+
+</div>
+
+<br />
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/overview-light.png" />
+    <img src="docs/images/overview-dark.png" alt="Proton VPN Gateway Overview console" width="920" />
+  </picture>
+</p>
+
+## Features
+
+- **Shared Tunnel, Dual Entry Points** — Route whole devices via a **Tailscale exit node** and individual apps via an **HTTP proxy** (`:8888`) through the same Proton VPN tunnel, toggled independently without restarting the VPN.
+- **Fail-Closed by Default** — Starts with all client traffic blocked. Any route fault blocks forwarding via `nftables` until connectivity is verified again; optionally keep traffic blocked even when VPN is intentionally turned off.
+- **Dual-Stack WireGuard on `sing-box`** — Native IPv4 and IPv6 egress verified over HTTPS before client traffic opens, with private-network destination blocking (`ip_is_private`) and explicit Proton tunnel DNS (`10.2.0.1:53`) support.
+- **Official Proton Linux SDK** — Sign in with your Proton account and 2FA right from the web console. Issues per-route persistent WireGuard certificates, renews them automatically without dropping active connections, and revokes keys cleanly on switch or sign-out.
+- **Smart Server Directory & Load Rebalancing** — Filter eligible dual-stack servers by country, search query, and Proton 3-tier load (`1–75% Low`, `76–90% Medium`, `91–100% High`). Pin a specific server or stay on automatic Proton recommendation with overload rebalancing.
+- **Modern Bilingual Web Console** — Loopback-bound by default, protected by a per-installation admin token, CSRF tokens, and `__Host-` session cookies. Ships in **English** and **한국어** with **Light** and **Dark** themes.
+- **Multi-Arch Linux Containers** — Pre-built `linux/amd64` and `linux/arm64` images published to GHCR with one standalone `compose.yaml`.
+
+<details>
+<summary><strong>Preview: Server Directory (3-tier load filtering &amp; pinning)</strong></summary>
+
+<br />
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/servers-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/servers-light.png" />
+    <img src="docs/images/servers-dark.png" alt="Proton VPN Gateway Server Directory" width="920" />
+  </picture>
+</p>
+
+</details>
+
+## Architecture
+
+Proton VPN Gateway splits Tailscale ingress from VPN egress across two minimal containers connected by an isolated `transit` bridge (`enable_ip_masquerade: false`), so host/LAN Tailscale traffic stays direct while forwarded exit traffic is strictly gated by `nftables` and `sing-box`:
+
+```mermaid
+flowchart LR
+    subgraph Clients["Client Devices & Apps"]
+        TSClient["Tailscale Device<br/>(Exit Node Client)"]
+        AppClient["Local / Tailnet App<br/>(HTTP Proxy Client)"]
+    end
+
+    subgraph Stack["Docker Compose Stack (Linux Host)"]
+        subgraph TS["tailscale container"]
+            Tailscaled["tailscaled + serve :8888<br/>(policy routing table 123)"]
+        end
+
+        subgraph Console["console container"]
+            NFT["nftables fail-closed<br/>(transit ↔ sbtun)"]
+            SingBox["sing-box<br/>(HTTP :8888 + TUN sbtun + DNS)"]
+            Litestar["Litestar Console + Web UI<br/>(127.0.0.1:9180)"]
+        end
+    end
+
+    Proton["Proton VPN<br/>Dual-Stack WireGuard"]
+    WAN["Direct Host WAN<br/>(only when VPN off &amp; allowed)"]
+
+    TSClient -->|"Tailscale WireGuard"| Tailscaled
+    AppClient -->|"127.0.0.1:8888 / tailnet:8888"| SingBox
+    Tailscaled -->|"transit bridge (no host NAT)"| NFT
+    NFT --> SingBox
+    Litestar -. "manages policy & certs" .-> SingBox
+    SingBox -->|"VPN mode (IPv4 + IPv6)"| Proton
+    SingBox -. "Direct mode (optional)" .-> WAN
+```
+
+## Quick Start
+
+### Requirements
+
+- Linux Docker host with `/dev/net/tun`
+- **Docker Engine 28.0** or newer
+- **Docker Compose 2.36** or newer
+
+### 1. Download `compose.yaml` and start the stack
 
 ```sh
+mkdir -p proton-vpn-gateway && cd proton-vpn-gateway
+curl -fsSLO https://github.com/nbsp1221/proton-vpn-gateway/releases/latest/download/compose.yaml
 docker compose up -d
 docker compose exec console gateway access
 ```
 
-The access command prints the console URL and this installation's private administrator token. Enter the token in the browser to unlock the console. Use **Lock** (or **Lock console** in Settings) to end the browser session independently of Proton.
+`gateway access` prints the console URL and this installation's private administrator token.
 
-The console is published on the host at `127.0.0.1:9180`. From another computer you can forward it over SSH:
+### 2. Open the console
+
+The console binds to `127.0.0.1:9180` on the Docker host. From another machine, forward both ports over SSH:
 
 ```sh
 ssh -NT \
@@ -21,41 +127,66 @@ ssh -NT \
   -L 127.0.0.1:8888:127.0.0.1:8888 user@linux-host
 ```
 
-> **Note for Safari users**: Because the console sets a `Secure` (`__Host-`) session cookie, open `http://localhost:9180/` (or use an HTTPS reverse proxy) rather than `http://127.0.0.1:9180/` in Safari.
+> [!NOTE]
+> **Safari users**: Because the console sets a `Secure` (`__Host-`) session cookie, open `http://localhost:9180/` (or use an HTTPS reverse proxy) rather than `http://127.0.0.1:9180/` in Safari.
 
-To use your own HTTPS reverse proxy, set `CONSOLE_URL` to the public origin and forward requests to the console, preserving the `Host` header. A proxy on the host can use the loopback port. A containerized proxy can use port 8080 on a shared Docker network. The operator manages the domain, certificates and public access.
+<details>
+<summary><strong>Optional: Serve the console behind an HTTPS reverse proxy (Caddy example)</strong></summary>
 
-The console uses Litestar's 14-day server session lifetime. To override it, set `CONSOLE_SESSION_MAX_AGE_SECONDS` to a positive number of seconds in your Compose environment or adjacent `.env` file and recreate the console. The browser still receives a session cookie.
+Set `CONSOLE_URL` to your public HTTPS origin in `.env` (for example `CONSOLE_URL=https://vpn.example.com`) and attach `console` to your shared reverse-proxy Docker network, forwarding requests to `console:8080` while preserving the `Host` header:
 
-The host publishes the app proxy on `127.0.0.1:8888` by default. Set `PROXY_PORT` to change the host port. The tailnet proxy always listens on port 8888. To share it on a LAN, set `PROXY_BIND` to the host's LAN address. Setting it to `0.0.0.0` publishes it on every IPv4 interface. Anyone who can reach that port can use the enabled proxy without signing in. The operator controls network access through the bind address, routing and firewall. Connections to the gateway's Tailscale address use the tailnet's existing access rules.
+```caddyfile
+vpn.example.com {
+    reverse_proxy proton-vpn-gateway-console-1:8080
+}
+```
 
-## Connect
+> Keep `console`'s `default` network `gw_priority: 1` intact so container egress always uses the default uplink rather than the proxy network.
 
-The Tailscale node name defaults to `vpn-gateway`. To choose another name, set `TS_HOSTNAME` in the `.env` file beside `compose.yaml` and run `docker compose up -d tailscale`.
+</details>
 
-1. Open [the web console](http://127.0.0.1:9180/), unlock it with the installation token, and sign in to Proton in **Settings**. Complete an authenticator challenge when prompted.
-2. In **Overview**, click **Connect VPN** to choose a recommended server. Its country becomes the selected exit country. You can switch **Exit country** (with **Recommended country (Auto)**) or open **Servers** to filter by load tier (1–75% Low · 76–90% Medium · 91–100% High) and pin a specific server. The console verifies IPv4 and IPv6 HTTPS requests through sing-box before opening client traffic.
-3. The app proxy is off on a new installation. Toggle **App HTTP proxy** in **Overview** to enable it immediately without restarting the VPN. Connect the app to `http://127.0.0.1:8888` through the SSH forward, or use the displayed tailnet address from a tailnet device.
-4. For a whole device, click **Sign in to Tailscale**. The gateway automatically advertises its IPv4 and IPv6 exit routes. On first registration, a tailnet admin opens the gateway in [Machines](https://login.tailscale.com/admin/machines), chooses **Edit route settings**, enables **Use as exit node**, and saves. When the web console shows **Available**, select the gateway on the client device.
-5. Clicking **Turn VPN off** uses the host's ordinary internet connection by default. Enable **Block internet while VPN is off** in **Settings** to block both paths on deliberate disconnect, too. A VPN fault always blocks client traffic. Stopping exit advertisements and disabling the app proxy are independent controls.
+### 3. Connect Proton VPN & Tailscale
 
-Proton determines which servers your account can use. Automatic routing excludes Secure Core and Tor. Manual connections require a verified dual-stack server type. Secure Core and Tor have not passed that qualification. The directory also shows account servers that cannot be selected when switched to **All catalog**.
+1. Open [http://127.0.0.1:9180/](http://127.0.0.1:9180/), unlock the console with the administrator token, and sign in to Proton under **Settings** (completing 2FA if enabled).
+2. In **Overview**, click **Connect VPN** to connect to a recommended dual-stack server, switch **Exit country**, or open **Servers** to filter by load tier and pin a specific server.
+3. Toggle **App HTTP proxy** in **Overview** to enable `http://127.0.0.1:8888` (and the tailnet proxy URL) without restarting the tunnel.
+4. Click **Sign in to Tailscale** to register the gateway node, then approve **Use as exit node** in [Tailscale Machines](https://login.tailscale.com/admin/machines). Once **Overview** displays **Available**, select the gateway as an exit node on your devices.
+5. Click **Turn VPN off** to return to the host connection, or enable **Block internet while VPN is off** in **Settings** for strict kill-switch behavior even on deliberate disconnect.
 
-Automatic mode chooses the lowest Proton score in the selected country. When the SDK refreshes server loads, it checks whether the current server is at least 91% loaded. It switches only if another eligible server in the same country has a lower score and is at most 90% loaded. A switch can interrupt existing connections. If the first connectivity check with a newly issued key fails, automatic recovery retries the same eligible server and key once. If that check also fails, the next alternative search skips the failed server and its known entry IP. A pinned server stays selected during recovery. If its tunnel fails, client traffic stays blocked until that server works or you change the selection.
+## Configuration
+
+Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize any setting:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `GATEWAY_VERSION` | `0.2.0` | Container image tag to run (`0.2.0`, `latest`, etc.) |
+| `CONSOLE_PORT` | `9180` | Host loopback port for the web console (`127.0.0.1:<port>`) |
+| `CONSOLE_URL` | `http://127.0.0.1:${CONSOLE_PORT}` | Public origin used for allowed-host and CSRF checks |
+| `CONSOLE_SESSION_MAX_AGE_SECONDS` | *(14 days)* | Optional browser session lifetime override in seconds |
+| `PROXY_BIND` | `127.0.0.1` | Host IPv4 bind address for the app HTTP proxy (`0.0.0.0` exposes on all interfaces without auth) |
+| `PROXY_PORT` | `8888` | Host port for the app HTTP proxy (tailnet proxy always listens on `8888`) |
+| `TS_HOSTNAME` | `vpn-gateway` | Tailscale node hostname shown in your tailnet |
+| `TRANSIT_PREFIX` | `172.30.248` | Internal IPv4 `/28` prefix for `console ↔ tailscale` transit |
+| `TRANSIT_PREFIX6` | `fd48:7076:6700:1` | Internal IPv6 `/64` prefix for `console ↔ tailscale` transit |
 
 ## Operation
 
-The console runs sing-box in its container network namespace. The Tailscale container forwards exit traffic to it over an internal Docker network. The exit node uses Proton DNS through the VPN or the deployment's DNS in direct mode. If a client addresses another DNS server explicitly, the gateway forwards that request over the selected route.
+### Routing & DNS
 
-The gateway checks HTTPS connectivity through the selected route before opening traffic and once a minute while healthy. VPN mode requires IPv4 and IPv6. Direct mode requires IPv4. Each family tries Cloudflare first and Google if needed. A failed check blocks clients while the gateway checks again. A second failure stops the engine. When a route opens, the gateway looks up its public IP addresses for display through ipify, using icanhazip as a fallback. A lookup outage leaves the address unknown and the healthy route open.
+- Exit-node traffic uses Proton DNS (`10.2.0.1`) in VPN mode or the deployment's local resolver in direct mode. Clients explicitly addressing another DNS server (including `10.2.0.1:53` over UDP/TCP in VPN mode) are forwarded through the active route.
+- Both the app proxy and exit TUN reject RFC 1918 / private destinations (`ip_is_private`) so clients cannot pivot into host loopback or LAN services behind the gateway.
+- Automatic selection excludes Secure Core and Tor; manual connections require a verified dual-stack (`IPv6`) server. Full account servers remain browsable under **All catalog**.
 
-The gateway renews the active Proton certificate at Proton's scheduled refresh time using the same WireGuard key. A successful renewal keeps existing connections open. If Proton is temporarily unreachable, a healthy tunnel can keep carrying traffic until the certificate expires. At expiry the gateway stops that tunnel and requires a verified VPN connection before reopening traffic.
+### Verification, Recovery & Certificate Renewal
 
-Compose stores the Proton session, route settings and certificate in the `account` volume, and the Tailscale node identity in `ts-state`. Keep the same Compose project name and volumes when updating. Replacing the container then reuses the approved node. Deleting `ts-state` creates a new identity on the next registration and requires a new approval.
+- Before opening client traffic (and every 60 seconds while healthy), the gateway verifies HTTPS connectivity through `sing-box` — IPv4 + IPv6 in VPN mode, IPv4 in direct mode (Cloudflare primary, Google fallback). Two consecutive failures stop the engine and keep clients blocked until recovery succeeds.
+- When Proton refreshes server loads and the active automatic server reaches `≥ 91%` load, the gateway switches only if another eligible server in the same country has a lower score and `≤ 90%` load.
+- Active Proton WireGuard certificates are renewed at Proton's scheduled refresh time using the same key so live connections stay open. Expired certificates stop the tunnel until a verified connection is re-established.
 
-Pick non-overlapping `TRANSIT_PREFIX` and `TRANSIT_PREFIX6` values if the default internal subnets conflict with your network. For example the IPv4 value `172.30.248` selects `172.30.248.0/28`.
+### Persistence & Uninstall
 
-To uninstall, sign out of Proton in the console to revoke issued route certificates, remove the node in Tailscale Machines, and stop the SSH forward. From the original checkout, using the original Compose project name:
+- Compose stores the Proton session, route policy, admin token, and active certificate in the `account` volume, and the Tailscale node identity in `ts-state`. Keeping the same Compose project name and volumes across upgrades preserves both.
+- To uninstall cleanly, sign out of Proton in **Settings** (revoking issued route certificates), remove the node in [Tailscale Machines](https://login.tailscale.com/admin/machines), and run:
 
 ```sh
 docker compose down --volumes --rmi local
@@ -63,19 +194,23 @@ docker compose down --volumes --rmi local
 
 ## Development
 
-From a source checkout, build both images with `docker compose -f compose.yaml -f compose.build.yaml build`. The Tailscale image adds the gateway's startup script to the official Tailscale image.
-
-The Linux image uses `uv` and `uv.lock` for Litestar and Uvicorn. The virtual environment also imports Debian Python packages because Proton distributes the Linux SDK through apt. The frontend uses Node 24 and the `pnpm` version in `web/package.json`.
+Build both images locally from a source checkout:
 
 ```sh
-# Backend checks
+docker compose -f compose.yaml -f compose.build.yaml build
+```
+
+Run the backend and frontend checks:
+
+```sh
+# Backend (Python + uv)
 uv sync --locked
 uv run ruff format --check
 uv run ruff check
 uv run ty check
 uv run pytest
 
-# Frontend checks
+# Frontend (Node 24 + pnpm)
 cd web
 pnpm install --frozen-lockfile
 pnpm format:check
@@ -85,14 +220,15 @@ pnpm test
 pnpm build
 ```
 
-The backend uses [Proton's server selection](https://github.com/ProtonVPN/python-proton-vpn-api-core/blob/v6.2.0/proton/vpn/session/servers/logicals.py), [sing-box WireGuard endpoints](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) and [TUN](https://sing-box.sagernet.org/configuration/inbound/tun/). Tailscale registration and approval follow the [Docker integration](https://tailscale.com/docs/features/containers/docker) and [exit-node setup](https://tailscale.com/docs/features/exit-nodes).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions, Changesets release workflow, and PR guidelines. For vulnerability reporting and the security model, see [SECURITY.md](SECURITY.md).
 
-## Releases
+## Built With
 
-For a user-visible change, run `pnpm install --frozen-lockfile` and `pnpm changeset` from the repository root. Include the generated Changeset in the pull request. Merging changes into `main` updates the Changesets release PR with the changelog, package versions and Compose image tags.
-
-Merge the release PR to run the hygiene, Python and web checks, build both images on native Linux amd64 and arm64 runners, and test a fresh Compose installation on each. The release job publishes the two version tags, verifies anonymous installation, and attaches the tested `compose.yaml` to the GitHub Release. The stable `latest` tags follow the release. On first publication, the package owner must make both GHCR packages public to allow anonymous pulls. If the release paused at that check, rerun the failed job.
+- [python-proton-vpn-api-core](https://github.com/ProtonVPN/python-proton-vpn-api-core) — Official Proton VPN Linux SDK & server scoring
+- [sing-box](https://sing-box.sagernet.org/) — WireGuard endpoint, TUN stack, DNS, and HTTP proxy engine
+- [Tailscale](https://tailscale.com/docs/features/exit-nodes) — Exit-node routing and tailnet proxy serving
+- [Litestar](https://litestar.dev/) & [React](https://react.dev/) + [shadcn/ui](https://ui.shadcn.com/) — Backend API and web console
 
 ## License
 
-Proton VPN Gateway is licensed under [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE). Third-party notices and upstream licenses are documented in [THIRD_PARTY.md](THIRD_PARTY.md).
+Proton VPN Gateway is licensed under the [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE). Third-party notices and upstream licenses are documented in [THIRD_PARTY.md](THIRD_PARTY.md).

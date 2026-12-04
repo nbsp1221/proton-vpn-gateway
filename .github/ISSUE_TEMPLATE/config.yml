@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Homelab Setups (GitHub Discussions)
+    url: https://github.com/nbsp1221/proton-vpn-gateway/discussions
+    about: Ask setup questions, share reverse proxy configs, or discuss ideas.
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/nbsp1221/proton-vpn-gateway/security/advisories/new
+    about: Report a security issue privately instead of opening a public issue.
