@@ -130,7 +130,13 @@ async def issue(
     folder.mkdir(mode=0o700, exist_ok=False)
     key = VPNSecrets()
 
-    # Save the unique revocation handle before the request, including for lost responses.
+    # Save requester ownership and revocation handle before the request,
+    # including for lost responses.
+    owner: dict[str, Any] = {"session": scope[0]}
+    account = session_account(session)
+    if account:
+        owner["account"] = account
+    write_json(folder / "owner.json", owner)
     handle = folder / "revoke.json"
     handle.write_text(json.dumps({"ClientPublicKey": key.ed25519_pk_pem}))
 
@@ -153,7 +159,6 @@ async def issue(
     issued = await session.async_api_request(CERTIFICATES, method="POST", jsondata=request)
     lease = certificate_lease(issued, request, key.proton_fingerprint_from_x25519_pk)
     lease["session"] = scope[0]
-    account = session_account(session)
     if account:
         lease["account"] = account
     lease["pending"] = scope
@@ -292,6 +297,7 @@ async def revoke(
 
     (folder / "config.json").unlink(missing_ok=True)
     (folder / "lease.json").unlink(missing_ok=True)
+    (folder / "owner.json").unlink(missing_ok=True)
     handle.unlink()
     folder.rmdir()
 

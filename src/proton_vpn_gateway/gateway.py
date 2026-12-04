@@ -497,14 +497,29 @@ class Gateway:
             if folder == keep:
                 continue
             meta = folder / "lease.json"
+            owner_file = folder / "owner.json"
+            record: dict[str, Any] | None = None
             if meta.exists():
-                lease = json.loads(meta.read_text())
-                ownership = self._lease_ownership(self.holder.session, lease)
-                if ownership == "other":
-                    continue
-                if ownership == "account":
-                    await revoke(self.holder.session, folder, keep_if_missing=True)
-                    continue
+                record = json.loads(meta.read_text())
+            elif owner_file.exists():
+                record = json.loads(owner_file.read_text())
+
+            ownership = (
+                self._lease_ownership(self.holder.session, record)
+                if record is not None
+                else "session"
+            )
+            if ownership == "other":
+                continue
+            if not meta.exists() and not (folder / "revoke.json").exists():
+                if ownership == "session":
+                    owner_file.unlink(missing_ok=True)
+                    if not any(folder.iterdir()):
+                        folder.rmdir()
+                continue
+            if ownership == "account":
+                await revoke(self.holder.session, folder, keep_if_missing=True)
+                continue
             await revoke(self.holder.session, folder, missing_ok=True)
 
     def profile_scope(self, policy: Policy) -> list[str]:
@@ -612,7 +627,7 @@ class Gateway:
 
         lease = json.loads((folder / "lease.json").read_text())
         name: str = lease["name"]
-        if lease["expires"] <= time.time() or name in excluded:
+        if lease.get("discarded") or lease["expires"] <= time.time() or name in excluded:
             return None
         if (selected and name != selected) or (policy.server and name != policy.server):
             return None

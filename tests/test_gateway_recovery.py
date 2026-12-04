@@ -357,3 +357,104 @@ async def test_cross_session_retire_preserves_handle_when_proton_reports_zero_co
     )
     await g.Gateway(SimpleNamespace(session=true_owner), asyncio.Lock()).retire()
     assert not folder.exists()
+
+
+async def test_last_verified_profile_skips_discarded_lease_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    session = SimpleNamespace(logged_in=True, UID="session-a", AccountName="alice@proton.me")
+    policy = g.Policy(mode="vpn", country="NL", server="NL#1")
+
+    folder = tmp_path / "cert-interrupted"
+    folder.mkdir()
+    g.write_json(
+        folder / "lease.json",
+        {
+            "name": "NL#1",
+            "expires": time() + 3600,
+            "session": "session-a",
+            "account": "alice@proton.me",
+            "pending": ["session-a", "NL", "NL#1"],
+        },
+    )
+    g.write_json(folder / "config.json", {"endpoints": [{"peers": [{"address": "192.0.2.1"}]}]})
+    g.write_json(
+        tmp_path / "verified.json",
+        {
+            "folder": folder.name,
+            "session": "session-a",
+            "country": "NL",
+            "server": "NL#1",
+        },
+    )
+
+    gw = g.Gateway(SimpleNamespace(session=session), asyncio.Lock())
+    gw.policy = policy
+    monkeypatch.setattr(g, "revoke", AsyncMock(side_effect=RuntimeError("offline")))
+    await gw.discard_pending(keep_name="NL#2")
+
+    # Simulate gateway restart with the persisted verified.json + discarded lease.json.
+    restarted = g.Gateway(SimpleNamespace(session=session), asyncio.Lock())
+    assert restarted.last_verified_profile(policy, None, set()) is None
+
+
+async def test_lost_issue_response_cleans_up_for_same_session_and_preserves_for_other_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from proton_vpn_gateway import wireguard as wg
+
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    peer = SimpleNamespace(enabled=True, entry_ip="198.51.100.10", x25519_pk="pubkey==", label="")
+    server = SimpleNamespace(
+        name="JP#1",
+        enabled=True,
+        tier=2,
+        features=[g.Feature.IPV6],
+        physical_servers=[peer],
+        get_random_physical_server=lambda: peer,
+    )
+    catalog = SimpleNamespace(user_tier=2, get_by_name=lambda _name: server)
+    monkeypatch.setattr(
+        wg,
+        "VPNSecrets",
+        lambda: SimpleNamespace(
+            ed25519_pk_pem="pk-lost-response",
+            wireguard_privatekey="priv==",
+            proton_fingerprint_from_x25519_pk="fp",
+        ),
+    )
+
+    session_a = SimpleNamespace(
+        UID="uid-a",
+        AccountName="alice@proton.me",
+        async_api_request=AsyncMock(side_effect=TimeoutError("lost response")),
+    )
+    candidate = tmp_path / "cert-lost"
+    with pytest.raises(TimeoutError):
+        await wg.issue(session_a, candidate, "JP#1", catalog, scope=["uid-a", "JP", ""])
+
+    assert (candidate / "revoke.json").exists()
+    assert (candidate / "owner.json").exists()
+    assert not (candidate / "lease.json").exists()
+
+    # Different account must not touch or delete Account A's revocation handle.
+    session_b = SimpleNamespace(
+        UID="uid-b",
+        AccountName="bob@proton.me",
+        async_api_request=AsyncMock(return_value={"Count": 0}),
+    )
+    await g.Gateway(SimpleNamespace(session=session_b), asyncio.Lock()).retire()
+    session_b.async_api_request.assert_not_awaited()
+    assert (candidate / "revoke.json").exists()
+    assert (candidate / "owner.json").exists()
+
+    # Same session cleans up even when Count=0 (e.g. failed issuance never created a cert).
+    session_a.async_api_request = AsyncMock(return_value={"Count": 0})
+    await g.Gateway(SimpleNamespace(session=session_a), asyncio.Lock()).retire()
+    session_a.async_api_request.assert_awaited_once()
+    assert not candidate.exists()
