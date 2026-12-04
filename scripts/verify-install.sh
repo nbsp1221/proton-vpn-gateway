@@ -68,7 +68,7 @@ docker compose exec -T tailscale sh -eu -c '
   transit_if=$(ip -4 -o route get "$TRANSIT_GATEWAY" | awk "{ for (i = 1; i <= NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit } }")
   ip route replace 1.1.1.1/32 via "$TRANSIT_GATEWAY" dev "$transit_if"
   trap "ip route del 1.1.1.1/32 >/dev/null 2>&1 || true" EXIT
-  wget -q -T 10 --spider https://1.1.1.1
+  wget -Y off -q -T 10 --spider https://1.1.1.1
 '
 
 docker compose exec -T tailscale tailscale status --json \

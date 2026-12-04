@@ -121,7 +121,10 @@ async def test_unverified_credential_is_reused_only_within_its_scope(
 ) -> None:
     monkeypatch.setattr(g, "ROOT", tmp_path)
 
-    gateway = g.Gateway(SimpleNamespace(session=SimpleNamespace(UID="account")), asyncio.Lock())
+    gateway = g.Gateway(
+        SimpleNamespace(session=SimpleNamespace(UID="account", AccountName="alice@proton.me")),
+        asyncio.Lock(),
+    )
     gateway.policy = g.Policy(mode="vpn", country="NL", server="NL#1")
 
     folder = tmp_path / "cert-pending"
@@ -129,20 +132,47 @@ async def test_unverified_credential_is_reused_only_within_its_scope(
     meta = folder / "lease.json"
     g.write_json(
         meta,
-        {"name": "NL#1", "expires": time() + 60, "pending": ["account", "NL", "NL#1"]},
+        {
+            "name": "NL#1",
+            "expires": time() + 60,
+            "session": "account",
+            "account": "alice@proton.me",
+            "pending": ["account", "NL", "NL#1"],
+        },
     )
 
     candidate = tmp_path / "cert-new"
     assert await gateway.profile(None, "NL#1", candidate, set()) == folder
 
+    # Another account must not touch or delete Alice's pending certificate metadata.
     gateway.holder.session.UID = "another-account"
+    gateway.holder.session.AccountName = "bob@proton.me"
     revoke = AsyncMock(side_effect=RuntimeError("offline"))
     monkeypatch.setattr(g, "revoke", revoke)
 
     await gateway.discard_pending(keep_name="NL#1")
 
-    assert not meta.exists()
+    assert meta.exists()
+    revoke.assert_not_awaited()
+
+    # Same session switching server marks the candidate discarded without losing owner metadata.
+    gateway.holder.session.UID = "account"
+    gateway.holder.session.AccountName = "alice@proton.me"
+    await gateway.discard_pending(keep_name="NL#2")
+
+    assert meta.exists()
+    updated = g.json.loads(meta.read_text())
+    assert updated["discarded"] is True
+    assert updated["session"] == "account"
+    assert updated["account"] == "alice@proton.me"
+    assert "pending" not in updated
     revoke.assert_awaited_once_with(gateway.holder.session, folder, missing_ok=True)
+
+    # Discarded candidate cannot be reused even within the same session.
+    issue_mock = AsyncMock()
+    monkeypatch.setattr(g, "issue", issue_mock)
+    assert await gateway.profile(None, "NL#1", candidate, set()) == candidate
+    issue_mock.assert_awaited_once()
 
 
 async def test_cold_automatic_profile_is_retried_before_selecting_an_alternative(
@@ -286,4 +316,44 @@ async def test_retire_revokes_previous_session_for_same_account_only(
 
     await gw.retire()
 
-    revoke_mock.assert_awaited_once_with(session, same_account, missing_ok=True)
+    revoke_mock.assert_awaited_once_with(session, same_account, keep_if_missing=True)
+
+
+async def test_cross_session_retire_preserves_handle_when_proton_reports_zero_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+
+    folder = tmp_path / "cert-reassigned"
+    folder.mkdir()
+    g.write_json(
+        folder / "lease.json",
+        {
+            "name": "JP#1",
+            "expires": time() + 3600,
+            "session": "old-uid",
+            "account": "ops@example.com",
+        },
+    )
+    g.write_json(folder / "revoke.json", {"ClientPublicKey": "pk-original"})
+    g.write_json(folder / "config.json", {"endpoints": []})
+
+    # Reassigned login address under a different account gets Count=0: keep revocation handle.
+    other_owner = SimpleNamespace(
+        UID="new-uid",
+        AccountName="ops@example.com",
+        async_api_request=AsyncMock(return_value={"Count": 0}),
+    )
+    await g.Gateway(SimpleNamespace(session=other_owner), asyncio.Lock()).retire()
+    assert (folder / "revoke.json").exists()
+    assert (folder / "lease.json").exists()
+
+    # Original account re-logging in gets Count=1: revokes and deletes local folder.
+    true_owner = SimpleNamespace(
+        UID="returned-uid",
+        AccountName="ops@example.com",
+        async_api_request=AsyncMock(return_value={"Count": 1}),
+    )
+    await g.Gateway(SimpleNamespace(session=true_owner), asyncio.Lock()).retire()
+    assert not folder.exists()

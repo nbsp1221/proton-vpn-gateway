@@ -266,7 +266,13 @@ async def refresh_profile(
     return updated
 
 
-async def revoke(session: Any, folder: Path, *, missing_ok: bool = False) -> None:
+async def revoke(
+    session: Any,
+    folder: Path,
+    *,
+    missing_ok: bool = False,
+    keep_if_missing: bool = False,
+) -> bool:
     handle = folder / "revoke.json"
     target = json.loads(handle.read_text())
 
@@ -279,6 +285,8 @@ async def revoke(session: Any, folder: Path, *, missing_ok: bool = False) -> Non
         jsondata=target,
     )
     count = result.get("Count")
+    if count == 0 and keep_if_missing:
+        return False
     if count != 1 and not (missing_ok and count == 0):
         raise RuntimeError(f"Unexpected revocation count: {count}")
 
@@ -288,3 +296,4 @@ async def revoke(session: Any, folder: Path, *, missing_ok: bool = False) -> Non
     folder.rmdir()
 
     log.info("Revoked %s certificate(s) in %s", count, folder.name)
+    return True

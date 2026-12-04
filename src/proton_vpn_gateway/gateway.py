@@ -471,15 +471,23 @@ class Gateway:
             raise InvalidPolicy("Unknown or unsupported country or server for this account.")
 
     @staticmethod
-    def _owns_lease_for_retirement(session: Any, lease: dict[str, Any]) -> bool:
+    def _lease_ownership(session: Any, lease: dict[str, Any]) -> str:
+        """Return 'session', 'account', or 'other' for a persisted lease."""
+        lease_session = lease.get("session") or (
+            lease["pending"][0]
+            if isinstance(lease.get("pending"), list) and lease["pending"]
+            else None
+        )
+        if lease_session == session.UID:
+            return "session"
+
         current_account = session_account(session)
         lease_account = lease.get("account")
-        if lease_account and current_account:
-            return lease_account == current_account
-        lease_session = lease.get("session")
-        if lease_session:
-            return lease_session == session.UID
-        return True
+        if lease_account and current_account and lease_account == current_account:
+            return "account"
+        if not lease_session and not lease_account:
+            return "session"
+        return "other"
 
     async def retire(self, keep: Path | None = None) -> None:
         if keep is None:
@@ -491,7 +499,11 @@ class Gateway:
             meta = folder / "lease.json"
             if meta.exists():
                 lease = json.loads(meta.read_text())
-                if not self._owns_lease_for_retirement(self.holder.session, lease):
+                ownership = self._lease_ownership(self.holder.session, lease)
+                if ownership == "other":
+                    continue
+                if ownership == "account":
+                    await revoke(self.holder.session, folder, keep_if_missing=True)
                     continue
             await revoke(self.holder.session, folder, missing_ok=True)
 
@@ -506,10 +518,21 @@ class Gateway:
             ):
                 continue
 
-            # Remove permission to reuse even if Proton cannot revoke the key yet.
-            meta.unlink()
+            ownership = self._lease_ownership(self.holder.session, lease)
+            if ownership == "other":
+                continue
+
+            if ownership == "session":
+                # Remove permission to reuse while preserving ownership metadata for retry.
+                lease.pop("pending", None)
+                lease["discarded"] = True
+                write_json(meta, lease)
+
             try:
-                await revoke(self.holder.session, meta.parent, missing_ok=True)
+                if ownership == "account":
+                    await revoke(self.holder.session, meta.parent, keep_if_missing=True)
+                else:
+                    await revoke(self.holder.session, meta.parent, missing_ok=True)
             except Exception as error:
                 log.warning("Candidate cleanup pending: %s", type(error).__name__)
 
@@ -535,7 +558,8 @@ class Gateway:
                 else None
             )
             if (
-                lease_owner != self.holder.session.UID
+                lease.get("discarded")
+                or lease_owner != self.holder.session.UID
                 or lease["name"] != name
                 or lease["expires"] <= time.time()
             ):
