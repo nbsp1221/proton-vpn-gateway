@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a reproducible defect in Proton VPN Gateway
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please sanitize any administrator tokens, Proton credentials, private tailnet IPs, or personal domains before submitting.
+        For security vulnerabilities, use [Private Vulnerability Reporting](https://github.com/nbsp1221/proton-vpn-gateway/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and concisely.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the issue.
+      placeholder: |
+        1. Start the stack with ...
+        2. Open Overview and select ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Gateway version / image tag
+      placeholder: e.g. 0.2.0
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Host environment
+      description: Linux distribution, kernel version, CPU architecture, Docker Engine, and Compose versions.
+      placeholder: e.g. Ubuntu 24.04 (kernel 6.8), amd64, Docker 28.0.4, Compose 2.36.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Relevant output from `docker compose logs console tailscale` (redact personal hostnames/IPs/tokens).
+      render: shell

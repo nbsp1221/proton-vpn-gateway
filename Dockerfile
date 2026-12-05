@@ -85,6 +85,12 @@ COPY licenses/ /usr/share/doc/proton-vpn-gateway/licenses/
 
 ENV HOME=/home/gateway
 
+LABEL org.opencontainers.image.title="Proton VPN Gateway" \
+      org.opencontainers.image.description="Self-hosted Proton VPN gateway and web console for a Tailscale exit node and HTTP proxy" \
+      org.opencontainers.image.url="https://github.com/nbsp1221/proton-vpn-gateway" \
+      org.opencontainers.image.documentation="https://github.com/nbsp1221/proton-vpn-gateway#readme" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
+
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS --max-time 3 http://127.0.0.1:8080/api/session >/dev/null || exit 1
 
