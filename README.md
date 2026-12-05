@@ -133,15 +133,15 @@ ssh -NT \
 <details>
 <summary><strong>Optional: Serve the console behind an HTTPS reverse proxy (Caddy example)</strong></summary>
 
-Set `CONSOLE_URL` to your public HTTPS origin in `.env` (for example `CONSOLE_URL=https://vpn.example.com`) and attach `console` to your shared reverse-proxy Docker network, forwarding requests to `console:8080` while preserving the `Host` header:
+Set `CONSOLE_URL` to your public HTTPS origin in `.env` (for example `CONSOLE_URL=https://vpn.example.com`), attach `console` to your shared reverse-proxy Docker network, and recreate the console container (`docker compose up -d console`) so the updated allowed-host list takes effect. Forward requests to `console:8080` (or an explicit unique network alias if the shared proxy network serves multiple projects) while preserving the `Host` header:
 
 ```caddyfile
 vpn.example.com {
-    reverse_proxy proton-vpn-gateway-console-1:8080
+    reverse_proxy console:8080
 }
 ```
 
-> Keep `console`'s `default` network `gw_priority: 1` intact so container egress always uses the default uplink rather than the proxy network.
+> Once `CONSOLE_URL` is set to your HTTPS origin, open that HTTPS URL in the browser instead of `http://127.0.0.1:9180/`. Keep `console`'s `default` network `gw_priority: 1` intact so container egress always uses the default uplink rather than the proxy network.
 
 </details>
 
@@ -162,7 +162,7 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize
 | `GATEWAY_VERSION` | `0.2.0` | Container image tag to run (`0.2.0`, `latest`, etc.) |
 | `CONSOLE_PORT` | `9180` | Host loopback port for the web console (`127.0.0.1:<port>`) |
 | `CONSOLE_URL` | `http://127.0.0.1:${CONSOLE_PORT}` | Public origin used for allowed-host and CSRF checks |
-| `CONSOLE_SESSION_MAX_AGE_SECONDS` | *(14 days)* | Optional browser session lifetime override in seconds |
+| `CONSOLE_SESSION_MAX_AGE_SECONDS` | *(14 days)* | Optional server-side session lifetime override in seconds (the browser still receives a session cookie) |
 | `PROXY_BIND` | `127.0.0.1` | Host IPv4 bind address for the app HTTP proxy (`0.0.0.0` exposes on all interfaces without auth) |
 | `PROXY_PORT` | `8888` | Host port for the app HTTP proxy (tailnet proxy always listens on `8888`) |
 | `TS_HOSTNAME` | `vpn-gateway` | Tailscale node hostname shown in your tailnet |

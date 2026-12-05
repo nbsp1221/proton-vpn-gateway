@@ -133,15 +133,15 @@ ssh -NT \
 <details>
 <summary><strong>선택: HTTPS 리버스 프록시 뒤에 배포하기 (Caddy 예시)</strong></summary>
 
-`.env`에 공개 HTTPS 출처(`CONSOLE_URL=https://vpn.example.com`)를 지정하고 `console` 컨테이너를 리버스 프록시 Docker 네트워크에 연결한 뒤 `Host` 헤더를 유지해 `console:8080`으로 전달합니다.
+`.env`에 공개 HTTPS 출처(`CONSOLE_URL=https://vpn.example.com`)를 지정하고 `console` 컨테이너를 공유 리버스 프록시 Docker 네트워크에 연결한 뒤 `docker compose up -d console`로 컨테이너를 재생성해 새 허용 `Host` 목록을 적용하세요. `Host` 헤더를 유지한 채 `console:8080`(공유 프록시 네트워크에 여러 프로젝트가 함께 붙어 있다면 고유한 네트워크 alias)으로 전달합니다.
 
 ```caddyfile
 vpn.example.com {
-    reverse_proxy proton-vpn-gateway-console-1:8080
+    reverse_proxy console:8080
 }
 ```
 
-> `console`의 `default` 네트워크에 설정된 `gw_priority: 1`은 유지해야 외부 출구 트래픽이 프록시 네트워크로 우회하지 않습니다.
+> `CONSOLE_URL`을 HTTPS 출처로 설정한 뒤에는 `http://127.0.0.1:9180/` 대신 설정한 HTTPS 주소로 접속하세요. `console`의 `default` 네트워크에 설정된 `gw_priority: 1`은 유지해야 외부 출구 트래픽이 프록시 네트워크로 우회하지 않습니다.
 
 </details>
 
@@ -162,7 +162,7 @@ vpn.example.com {
 | `GATEWAY_VERSION` | `0.2.0` | 실행할 컨테이너 이미지 태그 (`0.2.0`, `latest` 등) |
 | `CONSOLE_PORT` | `9180` | 호스트 루프백 콘솔 포트 (`127.0.0.1:<port>`) |
 | `CONSOLE_URL` | `http://127.0.0.1:${CONSOLE_PORT}` | 허용 Host 및 CSRF 검증에 사용되는 공개 Origin |
-| `CONSOLE_SESSION_MAX_AGE_SECONDS` | *(14일)* | 브라우저 세션 유지 시간(초 단위, 선택) |
+| `CONSOLE_SESSION_MAX_AGE_SECONDS` | *(14일)* | 서버 측 세션 만료 시간(초 단위, 선택 · 브라우저는 세션 쿠키를 유지) |
 | `PROXY_BIND` | `127.0.0.1` | 앱 HTTP 프록시 바인드 주소 (`0.0.0.0` 설정 시 인증 없이 모든 인터페이스 노출) |
 | `PROXY_PORT` | `8888` | 호스트 앱 HTTP 프록시 포트 (Tailnet 프록시는 항상 `8888`) |
 | `TS_HOSTNAME` | `vpn-gateway` | Tailnet에 표시되는 Tailscale 노드 호스트명 |

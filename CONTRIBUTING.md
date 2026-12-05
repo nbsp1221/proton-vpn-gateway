@@ -31,8 +31,12 @@ pnpm build
 Shell and Compose hygiene (Linux):
 
 ```sh
-sh -n docker/console-start.sh docker/gateway-access tailscale/start.sh
-bash -n scripts/verify-install.sh scripts/publish-release.sh
+for script in docker/console-start.sh docker/gateway-access tailscale/start.sh; do
+  sh -n "$script"
+done
+for script in scripts/verify-install.sh scripts/publish-release.sh; do
+  bash -n "$script"
+done
 docker compose -f compose.yaml -f compose.build.yaml config >/dev/null
 ```
 

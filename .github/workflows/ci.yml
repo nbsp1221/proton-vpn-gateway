@@ -29,8 +29,12 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Verify shell syntax and Compose configuration
         run: |
-          sh -n docker/console-start.sh docker/gateway-access tailscale/start.sh
-          bash -n scripts/verify-install.sh scripts/publish-release.sh
+          for script in docker/console-start.sh docker/gateway-access tailscale/start.sh; do
+            sh -n "$script"
+          done
+          for script in scripts/verify-install.sh scripts/publish-release.sh; do
+            bash -n "$script"
+          done
           docker compose -f compose.yaml -f compose.build.yaml config >/dev/null
       - name: Verify root release lockfile
         run: pnpm install --frozen-lockfile --lockfile-only
