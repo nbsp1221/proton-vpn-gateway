@@ -133,11 +133,27 @@ ssh -NT \
 <details>
 <summary><strong>Optional: Serve the console behind an HTTPS reverse proxy (Caddy example)</strong></summary>
 
-Set `CONSOLE_URL` to your public HTTPS origin in `.env` (for example `CONSOLE_URL=https://vpn.example.com`), attach `console` to your shared reverse-proxy Docker network, and recreate the console container (`docker compose up -d console`) so the updated allowed-host list takes effect. Forward requests to `console:8080` (or an explicit unique network alias if the shared proxy network serves multiple projects) while preserving the `Host` header:
+Set `CONSOLE_URL` to your public HTTPS origin in `.env` (for example `CONSOLE_URL=https://vpn.example.com`), declare your existing proxy network in a `compose.override.yaml` beside `compose.yaml`, and recreate the console container (`docker compose up -d console`):
+
+```yaml
+# compose.override.yaml
+services:
+  console:
+    networks:
+      proxy:
+        aliases:
+          - proton-vpn-gateway
+
+networks:
+  proxy:
+    external: true
+```
+
+Forward requests from Caddy to `proton-vpn-gateway:8080` while preserving the `Host` header:
 
 ```caddyfile
 vpn.example.com {
-    reverse_proxy console:8080
+    reverse_proxy proton-vpn-gateway:8080
 }
 ```
 

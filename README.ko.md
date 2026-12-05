@@ -133,11 +133,27 @@ ssh -NT \
 <details>
 <summary><strong>선택: HTTPS 리버스 프록시 뒤에 배포하기 (Caddy 예시)</strong></summary>
 
-`.env`에 공개 HTTPS 출처(`CONSOLE_URL=https://vpn.example.com`)를 지정하고 `console` 컨테이너를 공유 리버스 프록시 Docker 네트워크에 연결한 뒤 `docker compose up -d console`로 컨테이너를 재생성해 새 허용 `Host` 목록을 적용하세요. `Host` 헤더를 유지한 채 `console:8080`(공유 프록시 네트워크에 여러 프로젝트가 함께 붙어 있다면 고유한 네트워크 alias)으로 전달합니다.
+`.env`에 공개 HTTPS 출처(`CONSOLE_URL=https://vpn.example.com`)를 지정하고, `compose.yaml` 옆에 `compose.override.yaml`을 추가해 기존 프록시 네트워크를 선언한 뒤 `docker compose up -d console`로 컨테이너를 재생성하세요.
+
+```yaml
+# compose.override.yaml
+services:
+  console:
+    networks:
+      proxy:
+        aliases:
+          - proton-vpn-gateway
+
+networks:
+  proxy:
+    external: true
+```
+
+Caddy에서는 `Host` 헤더를 유지한 채 `proton-vpn-gateway:8080`으로 전달합니다.
 
 ```caddyfile
 vpn.example.com {
-    reverse_proxy console:8080
+    reverse_proxy proton-vpn-gateway:8080
 }
 ```
 
