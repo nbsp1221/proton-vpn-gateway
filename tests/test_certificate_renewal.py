@@ -103,3 +103,84 @@ async def test_retryable_refresh_uses_sdk_backoff_and_cap(
         assert start + delay <= gw.refresh_at <= time() + delay
 
     assert gw.failed_refresh_attempts == 2
+
+
+async def test_health_check_closes_both_ingresses_while_api_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = gateway.Gateway(SimpleNamespace(session=None), asyncio.Lock())
+    gw.policy = gateway.Policy(mode="vpn", country="JP", server="JP#1", proxy=True)
+    gw.active_profile = tmp_path
+    gw.process = Mock(returncode=None, wait=AsyncMock())
+    gw.phase = "vpn"
+    gw.refresh_at = time()
+    gw.next_health = float("inf")
+    wireguard.write_json(tmp_path / "lease.json", {"expires": time() + 60})
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def pending_refresh(*args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(gateway, "refresh_profile", pending_refresh)
+    monkeypatch.setattr(gateway, "CONFIG", tmp_path / "engine.json")
+    verify = AsyncMock(side_effect=RuntimeError("tunnel down"))
+    monkeypatch.setattr(gateway, "verify", verify)
+    guard = AsyncMock()
+    monkeypatch.setattr(gateway, "guard", guard)
+
+    async with asyncio.timeout(2):
+        await gw._run_watch_cycle()
+        await started.wait()
+        assert gw.phase == "vpn"
+        assert gw.refresh_task is not None and not gw.refresh_task.done()
+
+        gw.next_health = 0
+        await gw._run_watch_cycle()
+
+    assert verify.await_count == 2
+    assert all(call.args == (False, True) for call in guard.await_args_list)
+    assert guard.await_count == 2
+    assert cancelled.is_set()
+    assert gw.refresh_task is None and gw.process is None
+    assert gw.phase == "blocked"
+
+
+async def test_denied_background_renewal_closes_route_and_clears_verified_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class AccessDenied(Exception):
+        http_code = 401
+
+    gw = gateway.Gateway(SimpleNamespace(session=None), asyncio.Lock())
+    gw.policy = gateway.Policy(mode="vpn", proxy=True)
+    gw.process = Mock(returncode=None, wait=AsyncMock())
+    gw.phase = "vpn"
+    gw.active_profile = tmp_path
+    gw.refresh_at = time()
+    gw.next_health = float("inf")
+    verified = tmp_path / "verified.json"
+    wireguard.write_json(tmp_path / "lease.json", {"expires": time() + 60})
+    wireguard.write_json(verified, {})
+    monkeypatch.setattr(gateway, "ROOT", tmp_path)
+    monkeypatch.setattr(gateway, "CONFIG", tmp_path / "engine.json")
+    monkeypatch.setattr(gateway, "ProtonAPIError", AccessDenied)
+    monkeypatch.setattr(gateway, "refresh_profile", AsyncMock(side_effect=AccessDenied()))
+    guard = AsyncMock()
+    monkeypatch.setattr(gateway, "guard", guard)
+
+    await gw._run_watch_cycle()
+    assert gw.refresh_task is not None
+    await asyncio.wait({gw.refresh_task})
+    assert gw._next_watch_delay() == 0
+    with pytest.raises(AccessDenied):
+        await gw._run_watch_cycle()
+
+    assert not verified.exists()
+    assert gw.phase == "blocked"
+    guard.assert_awaited_once_with(False, True)

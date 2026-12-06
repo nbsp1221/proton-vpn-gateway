@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from proton.session.exceptions import ProtonAPINotReachable
@@ -236,6 +236,7 @@ async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_rout
 
     monkeypatch.setattr(gw, "stop", AsyncMock())
     monkeypatch.setattr(gw, "_start_engine", AsyncMock())
+    gw.process = Mock(returncode=None)
     monkeypatch.setattr(gw, "fetch_addresses", AsyncMock())
     endpoint = {"peers": [{"address": "192.0.2.1"}]}
     monkeypatch.setattr(

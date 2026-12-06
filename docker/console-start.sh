@@ -7,22 +7,7 @@ test -n "$transit_if"
 export TRANSIT_INTERFACE="$transit_if"
 
 # Guard the forwarding path before opening the console or restoring a saved profile.
-# Use add+delete instead of destroy so Linux 5.15 and 6.1 LTS kernels are supported.
-nft -f - <<EOF
-add table inet gateway
-delete table inet gateway
-table inet gateway {
-    chain input {
-        type filter hook input priority filter; policy accept;
-        iifname != "lo" tcp dport 8888 drop
-        iifname "${transit_if}" meta l4proto { udp, tcp } th dport 53 drop
-    }
-
-    chain forward {
-        type filter hook forward priority filter; policy drop;
-    }
-}
-EOF
+/opt/venv/bin/python -m proton_vpn_gateway.firewall
 
 for family in -4 -6; do
     ip "$family" route replace blackhole default metric 4096 table 124

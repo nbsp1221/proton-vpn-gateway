@@ -91,6 +91,27 @@ async def test_guard_uses_configured_transit_interface(monkeypatch: pytest.Monke
     assert 'iifname "sbtun" oifname "eth1" accept' in stdin
 
 
+async def test_proxy_toggle_cannot_open_unverified_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from proton_vpn_gateway import gateway as g
+
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+    guard = AsyncMock()
+    monkeypatch.setattr(g, "guard", guard)
+    gw = g.Gateway(None, asyncio.Lock())
+    gw.policy = g.Policy(mode="vpn")
+    gw.process = Mock(returncode=None)
+
+    status = await gw._apply_non_route_change(g.Policy(mode="vpn", proxy=True))
+
+    guard.assert_awaited_once_with(False, True)
+    assert status["phase"] == "blocked"
+
+
 async def test_toggling_block_off_while_vpn_active_preserves_tunnel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

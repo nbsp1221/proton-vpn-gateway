@@ -23,6 +23,7 @@ from proton.vpn.core.refresher.certificate_refresher import generate_backoff_val
 from proton.vpn.session.credentials import VPNPubkeyCredentials
 from proton.vpn.session.servers.types import ServerFeatureEnum as Feature
 
+from proton_vpn_gateway.firewall import ruleset
 from proton_vpn_gateway.wireguard import (
     available_peers,
     issue,
@@ -121,28 +122,7 @@ async def run(*args: str, stdin: str | None = None, timeout: float = 12) -> str:
 
 
 async def guard(ready: bool = False, proxy: bool = False) -> None:
-    transit_if = os.environ.get("TRANSIT_INTERFACE", "transit0")
-    rules = [
-        "flush chain inet gateway input",
-        "flush chain inet gateway forward",
-    ]
-
-    if not proxy or not ready:
-        rules.append('add rule inet gateway input iifname != "lo" tcp dport 8888 drop')
-
-    if not ready:
-        rules.append(
-            f'add rule inet gateway input iifname "{transit_if}" meta l4proto {{ udp, tcp }} th dport 53 drop'
-        )
-    else:
-        rules.extend(
-            [
-                f'add rule inet gateway forward iifname "{transit_if}" oifname "sbtun" accept',
-                f'add rule inet gateway forward iifname "sbtun" oifname "{transit_if}" accept',
-            ]
-        )
-
-    await run("nft", "-f", "-", stdin="\n".join(rules) + "\n")
+    await run("nft", "-f", "-", stdin=ruleset(ready=ready, proxy=proxy))
 
 
 def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
@@ -281,10 +261,21 @@ class Gateway:
         self.entry_ip: str | None = None
         self.expiry_timer: asyncio.TimerHandle | None = None
         self.refresh_at: float | None = None
+        self.refresh_task: asyncio.Task[None] | None = None
         self.failed_refresh_attempts = 0
 
     def _is_engine_running(self) -> bool:
         return self.process is not None and self.process.returncode is None
+
+    def _route_ready(self, phase: str) -> bool:
+        return phase != "blocked" and self._is_engine_running()
+
+    async def _set_route_phase(self, phase: str) -> None:
+        ready = self._route_ready(phase)
+        await guard(ready, self.policy.proxy)
+        if phase != "blocked" and not self._route_ready(phase):
+            raise RuntimeError("The verified route stopped before it could open.")
+        self.phase = phase
 
     def _is_policy_blocked(self, policy: Policy) -> bool:
         return policy.mode == "blocked" or (policy.mode == "off" and policy.block_off)
@@ -321,7 +312,6 @@ class Gateway:
         except (ProtonAPIError, ProtonAPINotAvailable, ProtonAPINotReachable) as error:
             if isinstance(error, ProtonAPIError) and error.http_code in (401, 403):
                 (ROOT / "verified.json").unlink(missing_ok=True)
-                await self.stop()
                 raise
             if isinstance(error, ProtonAPIError) and error.http_code != 429:
                 raise
@@ -345,9 +335,16 @@ class Gateway:
         self.ips = [result for result in results if isinstance(result, str)]
 
     async def stop(self) -> None:
+        refresh, self.refresh_task = self.refresh_task, None
+        if refresh:
+            refresh.cancel()
+
         try:
-            await guard()
+            await self._set_route_phase("blocked")
         finally:
+            if refresh:
+                await asyncio.gather(refresh, return_exceptions=True)
+
             if self.address_task:
                 self.address_task.cancel()
                 await asyncio.gather(self.address_task, return_exceptions=True)
@@ -814,12 +811,11 @@ class Gateway:
                     raise RuntimeError("VPN certificate expired during verification.")
                 self.schedule_certificate(lease)
 
-            await guard(True, policy.proxy)
+            await self._set_route_phase("vpn" if endpoint else "direct")
 
             if folder and lease is not None:
                 self._record_verified_profile(folder, policy, lease)
 
-            self.phase = "vpn" if endpoint else "direct"
             self.next_health = time.monotonic() + HEALTH_INTERVAL
             self.name = selected
             self.active_profile = folder
@@ -855,13 +851,12 @@ class Gateway:
             await verify(vpn)
             return True
         except Exception:
-            self.phase = "blocked"
             self.message = "Checking the route again. Client traffic is blocked."
 
         try:
-            await guard()
+            await self._set_route_phase("blocked")
             await verify(vpn)
-            await guard(True, self.policy.proxy)
+            await self._set_route_phase("vpn" if vpn else "direct")
         except Exception:
             if self.name:
                 self.remember_failure(self.name, self.entry_ip)
@@ -869,15 +864,18 @@ class Gateway:
             self.message = "Health check failed. Client traffic is blocked."
             return False
 
-        self.phase, self.message = ("vpn" if vpn else "direct"), ""
+        self.message = ""
         return True
 
     def _next_watch_delay(self) -> float:
+        if self.refresh_task is not None and self.refresh_task.done():
+            return 0
+
         if not self._is_engine_running():
             return self.recovery_delay or 30
 
         delay = max(0.0, self.next_health - time.monotonic())
-        if self.refresh_at is not None:
+        if self.refresh_task is None and self.refresh_at is not None:
             delay = min(delay, max(0.0, self.refresh_at - time.time()))
         return delay
 
@@ -902,6 +900,15 @@ class Gateway:
         if self._is_policy_blocked(self.policy):
             return
 
+        if self.refresh_task is not None and self.refresh_task.done():
+            refresh, self.refresh_task = self.refresh_task, None
+            try:
+                refresh.result()
+            except ProtonAPIError as error:
+                if error.http_code in (401, 403):
+                    await self.stop()
+                raise
+
         if not self._is_engine_running():
             try:
                 await self.apply(self.policy, recovering=True)
@@ -918,8 +925,14 @@ class Gateway:
                 await self.stop()
                 return
 
-        if self.refresh_at is not None and time.time() >= self.refresh_at:
-            await self.refresh_certificate()
+        if (
+            self.refresh_task is None
+            and self.refresh_at is not None
+            and time.time() >= self.refresh_at
+        ):
+            # Provider latency must not delay the next tunnel health check.
+            self.refresh_task = asyncio.create_task(self.refresh_certificate())
+            self.refresh_task.add_done_callback(lambda _: self.policy_changed.set())
 
         if time.monotonic() < self.next_health:
             return
@@ -967,13 +980,12 @@ class Gateway:
         await self.stop()
 
     def status(self) -> dict[str, Any]:
-        live = self._is_engine_running()
-        ready = live and self.phase != "blocked"
+        ready = self._route_ready(self.phase)
 
         return {
             "policy": asdict(self.policy),
             "configured": POLICY.exists(),
-            "phase": self.phase if live else "blocked",
+            "phase": self.phase if ready else "blocked",
             "server": self.name if ready else "",
             "addresses": self.ips if ready else [],
             "port": int(os.environ.get("PROXY_PORT", "8888")),
@@ -982,12 +994,11 @@ class Gateway:
 
     async def _apply_non_route_change(self, data: Policy) -> dict[str, Any]:
         if self.policy.proxy != data.proxy:
-            ready = self._is_engine_running()
-            await guard(ready, data.proxy)
+            await guard(self._route_ready(self.phase), data.proxy)
             try:
                 write_json(POLICY, asdict(data))
             except OSError:
-                await guard(ready, self.policy.proxy)
+                await guard(self._route_ready(self.phase), self.policy.proxy)
                 raise
             self.policy = data
         elif self.policy.block_off != data.block_off or not POLICY.exists():
