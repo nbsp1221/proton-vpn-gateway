@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from litestar import get, post
+from litestar import get, patch, post
 from litestar.exceptions import HTTPException
 from litestar.handlers import HTTPRouteHandler
 from litestar.params import JSONBody
@@ -79,6 +79,12 @@ class Policy:
 
         if self.mode == "vpn" and self.server and not self.country:
             raise InvalidPolicy("Choose a country for the pinned server.")
+
+
+@dataclass
+class Selection:
+    country: str
+    server: str = ""
 
 
 def routable(server: Any) -> bool:
@@ -1009,6 +1015,41 @@ class Gateway:
 
         return self.status()
 
+    async def _apply_requested_policy(self, data: Policy) -> dict[str, Any]:
+        try:
+            data.validate()
+
+            retry_vpn = data.mode == "vpn" and data == self.policy and not self._is_engine_running()
+            same_route = replace(self.policy, proxy=data.proxy, block_off=data.block_off) == data
+            block_off_safe = data.block_off == self.policy.block_off or data.mode != "off"
+            if not retry_vpn and same_route and block_off_safe:
+                return await self._apply_non_route_change(data)
+
+            if data.mode == "vpn" and (
+                not self.holder.session.logged_in or self.holder.session.needs_twofa
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Sign in to Proton to connect a VPN route.",
+                )
+
+            if data.mode == "vpn":
+                await self.validate_selection(data)
+
+            await self.apply(data, save=True)
+        except HTTPException:
+            raise
+        except InvalidPolicy as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=self.message or "Could not apply settings.",
+                extra={"source": "gateway-status"} if self.message else None,
+            ) from exc
+
+        return self.status()
+
     def routes(self) -> list[HTTPRouteHandler]:
         @get("/api/gateway")
         async def status() -> dict[str, Any]:
@@ -1017,42 +1058,13 @@ class Gateway:
         @post("/api/gateway", status_code=200)
         async def change(data: JSONBody[Policy]) -> dict[str, Any]:
             async with self.lock:
-                try:
-                    data.validate()
+                return await self._apply_requested_policy(data)
 
-                    retry_vpn = (
-                        data.mode == "vpn" and data == self.policy and not self._is_engine_running()
-                    )
-                    same_route = (
-                        replace(self.policy, proxy=data.proxy, block_off=data.block_off) == data
-                    )
-                    block_off_safe = data.block_off == self.policy.block_off or data.mode != "off"
-                    if not retry_vpn and same_route and block_off_safe:
-                        return await self._apply_non_route_change(data)
+        @patch("/api/gateway", status_code=200)
+        async def connect(data: JSONBody[Selection]) -> dict[str, Any]:
+            async with self.lock:
+                return await self._apply_requested_policy(
+                    replace(self.policy, mode="vpn", country=data.country, server=data.server)
+                )
 
-                    if data.mode == "vpn" and (
-                        not self.holder.session.logged_in or self.holder.session.needs_twofa
-                    ):
-                        raise HTTPException(
-                            status_code=401,
-                            detail="Sign in to Proton to connect a VPN route.",
-                        )
-
-                    if data.mode == "vpn":
-                        await self.validate_selection(data)
-
-                    await self.apply(data, save=True)
-                except HTTPException:
-                    raise
-                except InvalidPolicy as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail=self.message or "Could not apply settings.",
-                        extra={"source": "gateway-status"} if self.message else None,
-                    ) from exc
-
-                return self.status()
-
-        return [status, change]
+        return [status, change, connect]

@@ -155,3 +155,29 @@ async def test_toggling_block_off_while_vpn_active_preserves_tunnel(
     assert response.status_code == 200
     assert gw.policy.block_off is True
     apply_mock.assert_not_awaited()
+
+
+async def test_cli_selection_preserves_other_policy_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+    from proton_vpn_gateway import gateway as g
+
+    gw = g.Gateway(
+        SimpleNamespace(session=SimpleNamespace(logged_in=True, needs_twofa=False)), asyncio.Lock()
+    )
+    gw.policy = g.Policy(mode="vpn", country="JP", server="JP#160", proxy=True, block_off=True)
+    validate = AsyncMock()
+    apply = AsyncMock()
+    monkeypatch.setattr(gw, "validate_selection", validate)
+    monkeypatch.setattr(gw, "apply", apply)
+    async with AsyncTestClient(app=Litestar(route_handlers=gw.routes())) as client:
+        response = await client.patch("/api/gateway", json={"country": "NL"})
+
+    assert response.status_code == 200
+    policy = g.Policy(mode="vpn", country="NL", proxy=True, block_off=True)
+    validate.assert_awaited_once_with(policy)
+    apply.assert_awaited_once_with(policy, save=True)

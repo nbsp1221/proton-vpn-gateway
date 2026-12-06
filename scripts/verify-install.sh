@@ -43,7 +43,7 @@ docker compose exec -T console gateway access \
   | curl -fsS "${headers[@]}" -d @- "$base/api/session/login" \
   | jq -e '.unlocked' >/dev/null
 
-curl -fsS -b cookies "$base/api/gateway" > gateway.json
+curl -fsS --retry 15 --retry-all-errors --retry-delay 1 -b cookies "$base/api/gateway" > gateway.json
 jq -e '.phase == "blocked" and .policy.proxy == false' gateway.json >/dev/null
 
 if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 https://1.1.1.1 -o /dev/null; then
@@ -63,7 +63,12 @@ if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 http://127.0.0.1:8080/ap
   exit 1
 fi
 
-# Verify an off-subnet IPv4 HTTPS request traverses the transit bridge from tailscale through console.
+# Verify the CLI and traffic work while the console is stopped.
+docker compose stop console
+docker compose exec -T gateway gateway status | jq -e '.phase == "direct" and .policy.proxy' >/dev/null
+curl -fsS --noproxy '' --proxy "$proxy" --max-time 10 https://1.1.1.1 -o /dev/null
+
+# Verify an off-subnet IPv4 HTTPS request traverses the transit bridge from tailscale through gateway.
 docker compose exec -T tailscale sh -eu -c '
   transit_if=$(ip -4 -o route get "$TRANSIT_GATEWAY" | awk "{ for (i = 1; i <= NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit } }")
   ip route replace 1.1.1.1/32 via "$TRANSIT_GATEWAY" dev "$transit_if"

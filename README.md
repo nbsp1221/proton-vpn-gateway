@@ -79,10 +79,14 @@ flowchart LR
             Tailscaled["tailscaled + serve :8888<br/>(policy routing table 123)"]
         end
 
-        subgraph Console["console container"]
+        subgraph Gateway["gateway container"]
             NFT["nftables fail-closed<br/>(transit ↔ sbtun)"]
             SingBox["sing-box<br/>(HTTP :8888 + TUN sbtun + DNS)"]
-            Litestar["Litestar Console + Web UI<br/>(127.0.0.1:9180)"]
+            Control["Local control socket<br/>(policy, certificates, recovery)"]
+        end
+
+        subgraph Console["console container"]
+            Litestar["Admin Web UI<br/>(127.0.0.1:9180)"]
         end
     end
 
@@ -93,7 +97,8 @@ flowchart LR
     AppClient -->|"127.0.0.1:8888 / tailnet:8888"| SingBox
     Tailscaled -->|"transit bridge (no host NAT)"| NFT
     NFT --> SingBox
-    Litestar -. "manages policy & certs" .-> SingBox
+    Litestar -. "Unix socket" .-> Control
+    Control -. "applies policy" .-> SingBox
     SingBox -->|"VPN mode (IPv4 + IPv6)"| Proton
     SingBox -. "Direct mode (optional)" .-> WAN
 ```
@@ -157,7 +162,7 @@ vpn.example.com {
 }
 ```
 
-> Once `CONSOLE_URL` is set to your HTTPS origin, open that HTTPS URL in the browser instead of `http://127.0.0.1:9180/`. Keep `console`'s `default` network `gw_priority: 1` intact so container egress always uses the default uplink rather than the proxy network.
+> Once `CONSOLE_URL` is set, open that HTTPS URL in the browser.
 
 </details>
 
@@ -182,10 +187,22 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize
 | `PROXY_BIND` | `127.0.0.1` | Host IPv4 bind address for the app HTTP proxy (`0.0.0.0` exposes on all interfaces without auth) |
 | `PROXY_PORT` | `8888` | Host port for the app HTTP proxy (tailnet proxy always listens on `8888`) |
 | `TS_HOSTNAME` | `vpn-gateway` | Tailscale node hostname shown in your tailnet |
-| `TRANSIT_PREFIX` | `172.30.248` | Internal IPv4 `/28` prefix for `console ↔ tailscale` transit |
-| `TRANSIT_PREFIX6` | `fd48:7076:6700:1` | Internal IPv6 `/64` prefix for `console ↔ tailscale` transit |
+| `TRANSIT_PREFIX` | `172.30.248` | Internal IPv4 `/28` prefix for `gateway ↔ tailscale` transit |
+| `TRANSIT_PREFIX6` | `fd48:7076:6700:1` | Internal IPv6 `/64` prefix for `gateway ↔ tailscale` transit |
 
 ## Operation
+
+### Operate without the web console
+
+After signing in to Proton, you can stop the console and continue using the exit node and app proxy. Use the local CLI from the gateway container to inspect or change the route.
+
+```sh
+docker compose exec gateway gateway status
+docker compose exec gateway gateway connect JP
+docker compose exec gateway gateway connect JP 'JP#160'
+```
+
+Omit the server name to use automatic selection within the country. Quote the name when pinning a server. The gateway restores the saved route after a restart, and both client paths stay blocked until the route is verified.
 
 ### Routing & DNS
 
@@ -201,7 +218,7 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize
 
 ### Persistence & Uninstall
 
-- Compose stores the Proton session, route policy, admin token, and active certificate in the `account` volume, and the Tailscale node identity in `ts-state`. Keeping the same Compose project name and volumes across upgrades preserves both.
+- Compose stores the Proton session, route policy, and active certificate in `account`, the admin token in `console-state`, and the Tailscale node identity in `ts-state`. Keep the same Compose project name and volumes to preserve them.
 - To uninstall cleanly, sign out of Proton in **Settings** (revoking issued route certificates), remove the node in [Tailscale Machines](https://login.tailscale.com/admin/machines), and run:
 
 ```sh
