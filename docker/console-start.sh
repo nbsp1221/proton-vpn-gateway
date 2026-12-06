@@ -9,13 +9,6 @@ export TRANSIT_INTERFACE="$transit_if"
 # Guard the forwarding path before opening the console or restoring a saved profile.
 /opt/venv/bin/python -m proton_vpn_gateway.firewall
 
-for family in -4 -6; do
-    ip "$family" route replace blackhole default metric 4096 table 124
-    if ! ip "$family" rule show | grep -q "iif ${transit_if} lookup 124"; then
-        ip "$family" rule add priority 5001 iif "$transit_if" lookup 124
-    fi
-done
-
 ip -6 route replace fd7a:115c:a1e0::/48 via "$TRANSIT_EXIT6" dev "$transit_if"
 
 exec setpriv \

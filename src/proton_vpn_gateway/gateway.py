@@ -164,7 +164,11 @@ def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
                 "type": "tun",
                 "tag": "exit",
                 "interface_name": "sbtun",
-                "auto_route": False,
+                "auto_route": True,
+                "auto_redirect": True,
+                "include_interface": [os.environ["TRANSIT_INTERFACE"]],
+                # Keep client-selected resolvers on the selected route.
+                "dns_mode": "disabled",
                 "stack": "system",
                 "address": ["172.29.255.1/30", "fd69:3:1::1/126"],
             },
@@ -173,6 +177,7 @@ def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
         "route": {
             "rules": rules,
             "final": tag,
+            "auto_detect_interface": True,
         },
     }
 
@@ -716,9 +721,6 @@ class Gateway:
             await asyncio.sleep(_TUN_READY_INTERVAL)
         else:
             raise RuntimeError("Tunnel interface did not come up.")
-
-        for family in ("-4", "-6"):
-            await run("ip", family, "route", "replace", "default", "dev", "sbtun", "table", "124")
 
     def _record_verified_profile(
         self,

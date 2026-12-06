@@ -47,6 +47,7 @@ def test_routable_requires_ipv6_and_excludes_special_features() -> None:
 
 def test_engine_config_for_vpn_and_direct(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRANSIT_GATEWAY", "172.30.248.2")
+    monkeypatch.setenv("TRANSIT_INTERFACE", "eth1")
 
     endpoint = {"type": "wireguard", "tag": "proton"}
     vpn_cfg = engine_config(endpoint)
@@ -72,6 +73,14 @@ def test_engine_config_for_vpn_and_direct(monkeypatch: pytest.MonkeyPatch) -> No
     assert direct_cfg["dns"]["servers"][0]["type"] == "local"
     assert private_reject_rule in direct_cfg["route"]["rules"]
     assert all(rule.get("ip_cidr") != ["10.2.0.1/32"] for rule in direct_cfg["route"]["rules"])
+
+    for config in (vpn_cfg, direct_cfg):
+        tun = next(inbound for inbound in config["inbounds"] if inbound["type"] == "tun")
+        assert tun["auto_route"] is True
+        assert tun["auto_redirect"] is True
+        assert tun["include_interface"] == ["eth1"]
+        assert tun["dns_mode"] == "disabled"
+        assert config["route"]["auto_detect_interface"] is True
 
 
 async def test_guard_uses_configured_transit_interface(monkeypatch: pytest.MonkeyPatch) -> None:
