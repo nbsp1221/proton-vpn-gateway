@@ -7,9 +7,11 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from collections.abc import Collection
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -39,11 +41,11 @@ ROOT = Path.home() / ".config" / "gateway"
 POLICY = ROOT / "policy.json"
 CONFIG = ROOT / "sing-box.json"
 
-IFF_UP = 0x1  # Linux <linux/if.h>
 HEALTH_INTERVAL = 60
 ENGINE_STOP_TIMEOUT = 10  # sing-box CLI FatalStopTimeout
-_TUN_READY_ATTEMPTS = 50
-_TUN_READY_INTERVAL = 0.1
+_ENGINE_READY_TIMEOUT = 5
+_ENGINE_READY_INTERVAL = 0.1
+_ENGINE_API_PORT = 17898
 _OVERLOAD_THRESHOLD = 91
 _REBALANCE_MAX_LOAD = 90
 
@@ -95,12 +97,19 @@ def routable(server: Any) -> bool:
     )
 
 
-async def run(*args: str, stdin: str | None = None, timeout: float = 12) -> str:
+async def run(
+    *args: str,
+    stdin: str | None = None,
+    timeout: float = 12,
+    env: dict[str, str] | None = None,
+    log_failure: bool = True,
+) -> str:
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
 
     try:
@@ -116,12 +125,13 @@ async def run(*args: str, stdin: str | None = None, timeout: float = 12) -> str:
 
     if proc.returncode:
         # Commands receive file paths and fixed probe URLs, never a credential argument.
-        log.warning(
-            "%s exited %d: %s",
-            args[0],
-            proc.returncode,
-            err.decode(errors="replace")[:240],
-        )
+        if log_failure:
+            log.warning(
+                "%s exited %d: %s",
+                args[0],
+                proc.returncode,
+                err.decode(errors="replace")[:240],
+            )
         raise RuntimeError(f"{args[0]} failed.")
 
     return out.decode()
@@ -255,6 +265,7 @@ class Gateway:
         self.policy = Policy()
 
         self.process: asyncio.subprocess.Process | None = None
+        self.denied_process: asyncio.subprocess.Process | None = None
         self.phase = "blocked"
         self.message = ""
         self.name = ""
@@ -276,7 +287,11 @@ class Gateway:
         self.failed_refresh_attempts = 0
 
     def _is_engine_running(self) -> bool:
-        return self.process is not None and self.process.returncode is None
+        return (
+            self.process is not None
+            and self.process is not self.denied_process
+            and self.process.returncode is None
+        )
 
     def _route_ready(self, phase: str) -> bool:
         return phase != "blocked" and self._is_engine_running()
@@ -285,6 +300,7 @@ class Gateway:
         ready = self._route_ready(phase)
         await guard(ready, self.policy.proxy)
         if phase != "blocked" and not self._route_ready(phase):
+            await guard()
             raise RuntimeError("The verified route stopped before it could open.")
         self.phase = phase
 
@@ -312,6 +328,7 @@ class Gateway:
 
     async def refresh_certificate(self) -> None:
         folder = self.active_profile
+        process = self.process
         assert folder is not None
 
         # Only a successful renewal or an SDK-retryable error schedules another attempt.
@@ -321,7 +338,15 @@ class Gateway:
             current_lease = json.loads((folder / "lease.json").read_text())
             lease = await refresh_profile(self.holder.session, folder, current_lease)
         except (ProtonAPIError, ProtonAPINotAvailable, ProtonAPINotReachable) as error:
+            if self.process is not process or self.active_profile != folder:
+                return
             if isinstance(error, ProtonAPIError) and error.http_code in (401, 403):
+                # Like expiry, explicit denial must take effect even during catalog I/O.
+                self.denied_process = process
+                self.phase = "blocked"
+                if process is not None and process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
                 (ROOT / "verified.json").unlink(missing_ok=True)
                 raise
             if isinstance(error, ProtonAPIError) and error.http_code != 429:
@@ -335,6 +360,8 @@ class Gateway:
             self.refresh_at = time.time() + delay
             log.warning("Certificate refresh pending: %s", type(error).__name__)
         else:
+            if self.process is not process or self.active_profile != folder:
+                return
             self.schedule_certificate(lease)
 
     async def fetch_addresses(self, vpn: bool) -> None:
@@ -375,6 +402,7 @@ class Gateway:
                     await self.process.wait()
 
             self.process = None
+            self.denied_process = None
             self.active_profile = None
             self.entry_ip = None
             self.phase, self.name, self.ips = "blocked", "", []
@@ -708,25 +736,46 @@ class Gateway:
         return selected, folder, endpoint
 
     async def _start_engine(self, endpoint: dict[str, Any] | None) -> None:
-        write_json(CONFIG, engine_config(endpoint))
+        config = engine_config(endpoint)
+        secret = secrets.token_hex(32)
+        config["services"] = [
+            {
+                "type": "api",
+                "tag": "readiness",
+                "listen": "127.0.0.1",
+                "listen_port": _ENGINE_API_PORT,
+                "secret": secret,
+            }
+        ]
+        write_json(CONFIG, config)
         await run("sing-box", "check", "-c", str(CONFIG))
 
-        self.process = await asyncio.create_subprocess_exec("sing-box", "run", "-c", str(CONFIG))
+        process = await asyncio.create_subprocess_exec("sing-box", "run", "-c", str(CONFIG))
+        self.process = process
 
-        flags = Path("/sys/class/net/sbtun/flags")
-        for _ in range(_TUN_READY_ATTEMPTS):
-            if self.process.returncode is not None:
-                raise RuntimeError("sing-box could not start.")
-
-            try:
-                if int(flags.read_text(), 16) & IFF_UP:
-                    break
-            except FileNotFoundError:
-                pass
-
-            await asyncio.sleep(_TUN_READY_INTERVAL)
-        else:
-            raise RuntimeError("Tunnel interface did not come up.")
+        # The official API starts after TUN and auto_redirect post-start setup.
+        env = {**os.environ, "BOX_API_SECRET": secret}
+        try:
+            async with asyncio.timeout(_ENGINE_READY_TIMEOUT):
+                while process.returncode is None:
+                    try:
+                        await run(
+                            "sing-box",
+                            "api",
+                            "version",
+                            "--url",
+                            f"http://127.0.0.1:{_ENGINE_API_PORT}",
+                            env=env,
+                            log_failure=False,
+                        )
+                    except RuntimeError:
+                        await asyncio.sleep(_ENGINE_READY_INTERVAL)
+                    else:
+                        if process.returncode is None:
+                            return
+                raise RuntimeError("sing-box exited during initialization.")
+        except TimeoutError as exc:
+            raise RuntimeError("sing-box did not finish initialization.") from exc
 
     def _record_verified_profile(
         self,
@@ -1062,9 +1111,13 @@ class Gateway:
 
         @patch("/api/gateway", status_code=200)
         async def connect(data: JSONBody[Selection]) -> dict[str, Any]:
+            if not data.country or not data.country.isascii():
+                raise HTTPException(status_code=400, detail="Enter a two-letter country code.")
             async with self.lock:
                 return await self._apply_requested_policy(
-                    replace(self.policy, mode="vpn", country=data.country, server=data.server)
+                    replace(
+                        self.policy, mode="vpn", country=data.country.upper(), server=data.server
+                    )
                 )
 
         return [status, change, connect]

@@ -159,7 +159,8 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
 
     gw = gateway.Gateway(SimpleNamespace(session=None), asyncio.Lock())
     gw.policy = gateway.Policy(mode="vpn", proxy=True)
-    gw.process = Mock(returncode=None, wait=AsyncMock())
+    process = Mock(returncode=None, wait=AsyncMock())
+    gw.process = process
     gw.phase = "vpn"
     gw.active_profile = tmp_path
     gw.refresh_at = time()
@@ -174,9 +175,13 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
     guard = AsyncMock()
     monkeypatch.setattr(gateway, "guard", guard)
 
-    await gw._run_watch_cycle()
-    assert gw.refresh_task is not None
-    await asyncio.wait({gw.refresh_task})
+    async with gw.lock:
+        await gw._run_watch_cycle()
+        assert gw.refresh_task is not None
+        await asyncio.wait({gw.refresh_task})
+        process.kill.assert_called_once_with()
+        assert not verified.exists() and gw.status()["phase"] == "blocked"
+        guard.assert_not_awaited()
     assert gw._next_watch_delay() == 0
     with pytest.raises(AccessDenied):
         await gw._run_watch_cycle()
@@ -184,3 +189,46 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
     assert not verified.exists()
     assert gw.phase == "blocked"
     guard.assert_awaited_once_with(False, True)
+
+
+async def test_denial_from_an_old_engine_cannot_stop_its_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class AccessDenied(Exception):
+        http_code = 403
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def reject(*args: object) -> None:
+        started.set()
+        await release.wait()
+        raise AccessDenied
+
+    old_profile = tmp_path / "old"
+    old_profile.mkdir()
+    wireguard.write_json(old_profile / "lease.json", {})
+    verified = tmp_path / "verified.json"
+    wireguard.write_json(verified, {"folder": "new"})
+    old_engine = Mock(returncode=None)
+    new_engine = Mock(returncode=None)
+    gw = gateway.Gateway(SimpleNamespace(session=None), asyncio.Lock())
+    gw.active_profile = old_profile
+    gw.process = old_engine
+    gw.phase = "vpn"
+    monkeypatch.setattr(gateway, "ROOT", tmp_path)
+    monkeypatch.setattr(gateway, "ProtonAPIError", AccessDenied)
+    monkeypatch.setattr(gateway, "refresh_profile", reject)
+
+    async with asyncio.timeout(2):
+        refresh = asyncio.create_task(gw.refresh_certificate())
+        await started.wait()
+        gw.process = new_engine
+        gw.active_profile = tmp_path / "new"
+        release.set()
+        await refresh
+
+    old_engine.kill.assert_not_called()
+    new_engine.kill.assert_not_called()
+    assert gw.status()["phase"] == "vpn"
+    assert verified.exists()

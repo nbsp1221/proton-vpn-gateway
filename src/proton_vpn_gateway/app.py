@@ -13,7 +13,6 @@ import httpx
 from litestar import Litestar, Request, Response, get, route
 from litestar.config.csrf import CSRFConfig
 from litestar.exceptions import HTTPException
-from litestar.params import FromPath
 from litestar.static_files import create_static_files_router
 
 from proton_vpn_gateway.console_auth import TOKEN_PATH, ConsoleAuth, installation_token
@@ -54,11 +53,14 @@ def create_app() -> Litestar:
     csrf_cookie = "gateway_csrf_" + hashlib.sha256(csrf_secret.encode()).hexdigest()[:16]
     client = control_client()
 
-    async def forward(request: Request[Any, Any, Any], path: str) -> httpx.Response:
+    async def forward(request: Request[Any, Any, Any]) -> httpx.Response:
+        path = request.url.path
+        if any(part in (".", "..") for part in path.split("/")):
+            raise HTTPException(status_code=404)
         try:
             return await client.request(
                 request.method,
-                path,
+                httpx.URL(path=path, query=request.scope["query_string"] or None),
                 content=await request.body(),
                 headers={"Content-Type": request.headers["Content-Type"]}
                 if "Content-Type" in request.headers
@@ -67,27 +69,34 @@ def create_app() -> Litestar:
         except httpx.RequestError as exc:
             raise HTTPException(status_code=503, detail="The VPN gateway is unavailable.") from exc
 
-    @get("/api/session")
-    async def status(request: Request[Any, Any, Any]) -> dict[str, Any]:
-        if not await console.unlocked(request):
-            return {"phase": "locked", "csrf_cookie": csrf_cookie}
-
-        reply = await forward(request, "/api/session")
-        return {**reply.json(), "csrf_cookie": csrf_cookie}
-
-    @route("/api/{command:str}", http_method=["GET", "POST"], guards=[console.require_admin])
-    async def gateway_request(
-        command: FromPath[str], request: Request[Any, Any, Any]
-    ) -> Response[bytes]:
-        reply = await forward(request, f"/api/{command}")
+    def relay(reply: httpx.Response) -> Response[bytes]:
         return Response(
             reply.content,
             status_code=reply.status_code,
             media_type=reply.headers.get("Content-Type"),
         )
 
+    @get("/api/csrf")
+    async def csrf() -> dict[str, str]:
+        return {"csrf_cookie": csrf_cookie}
+
+    @get("/api/session")
+    async def status(request: Request[Any, Any, Any]) -> dict[str, Any] | Response[bytes]:
+        if not await console.unlocked(request):
+            return {"phase": "locked", "csrf_cookie": csrf_cookie}
+
+        reply = await forward(request)
+        if not reply.is_success:
+            return relay(reply)
+        return {**reply.json(), "csrf_cookie": csrf_cookie}
+
+    @route("/api/{command:path}", http_method=["GET", "POST"], guards=[console.require_admin])
+    async def gateway_request(request: Request[Any, Any, Any]) -> Response[bytes]:
+        return relay(await forward(request))
+
     return Litestar(
         route_handlers=[
+            csrf,
             status,
             *console.routes(),
             gateway_request,

@@ -121,6 +121,21 @@ async def test_proxy_toggle_cannot_open_unverified_route(
     assert status["phase"] == "blocked"
 
 
+def test_blocked_firewall_filters_transit_before_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    from proton_vpn_gateway.firewall import ruleset
+
+    monkeypatch.setenv("TRANSIT_INTERFACE", "eth1")
+    blocked = ruleset(ready=False, proxy=True)
+    assert 'hook prerouting priority raw; policy accept;\n        iifname "eth1" drop' in blocked
+    assert 'iifname != "lo" tcp dport 8888 drop' in blocked
+    assert 'oifname != "lo" tcp sport 8888 drop' in blocked
+    assert 'oifname "eth1" drop' in blocked
+    open_route = ruleset(ready=True, proxy=True)
+    assert 'iifname "eth1" drop' not in open_route
+    assert 'oifname "eth1" drop' not in open_route
+    assert "tcp sport 8888 drop" not in open_route
+
+
 async def test_toggling_block_off_while_vpn_active_preserves_tunnel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -175,9 +190,63 @@ async def test_cli_selection_preserves_other_policy_fields(monkeypatch: pytest.M
     monkeypatch.setattr(gw, "validate_selection", validate)
     monkeypatch.setattr(gw, "apply", apply)
     async with AsyncTestClient(app=Litestar(route_handlers=gw.routes())) as client:
-        response = await client.patch("/api/gateway", json={"country": "NL"})
+        for country in ("", " ", "ß"):
+            rejected = await client.patch("/api/gateway", json={"country": country})
+            assert rejected.status_code == 400
+        validate.assert_not_awaited()
+        apply.assert_not_awaited()
+        response = await client.patch("/api/gateway", json={"country": "nl"})
 
     assert response.status_code == 200
     policy = g.Policy(mode="vpn", country="NL", proxy=True, block_off=True)
     validate.assert_awaited_once_with(policy)
     apply.assert_awaited_once_with(policy, save=True)
+
+
+async def test_late_engine_failure_does_not_open_or_verify_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+    from proton_vpn_gateway import gateway as g
+
+    config = tmp_path / "engine.json"
+    process = Mock(returncode=None)
+
+    async def run(*args: str, **kwargs: object) -> str:
+        if args[1] == "check":
+            return ""
+        assert args[1:3] == ("api", "version")
+        listener = json.loads(config.read_text())["services"][0]
+        assert listener["listen"] == "127.0.0.1"
+        secret = listener["secret"]
+        assert len(secret) >= 32 and secret not in args
+        assert isinstance(kwargs["env"], dict) and kwargs["env"]["BOX_API_SECRET"] == secret
+        process.returncode = 1
+        raise RuntimeError("API unavailable")
+
+    monkeypatch.setenv("TRANSIT_GATEWAY", "192.0.2.2")
+    monkeypatch.setenv("TRANSIT_INTERFACE", "eth1")
+    monkeypatch.setattr(g, "ROOT", tmp_path)
+    monkeypatch.setattr(g, "CONFIG", config)
+    monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
+    monkeypatch.setattr(g, "run", run)
+    monkeypatch.setattr(g.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    verify = AsyncMock()
+    guard = AsyncMock()
+    monkeypatch.setattr(g, "verify", verify)
+    monkeypatch.setattr(g, "guard", guard)
+
+    gw = g.Gateway(None, asyncio.Lock())
+    async with AsyncTestClient(app=Litestar(route_handlers=gw.routes())) as client:
+        response = await client.post("/api/gateway", json={"mode": "off", "proxy": True})
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Could not start the route. Client traffic is blocked."
+    assert gw.status()["phase"] == "blocked"
+    assert all(call.args[0] is False for call in guard.await_args_list)
+    verify.assert_not_awaited()

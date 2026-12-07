@@ -96,12 +96,12 @@ function readStringField(value: unknown, key: string): string | undefined {
 export async function request<T>(path: string, data?: object): Promise<T> {
   let token = '';
   if (data) {
-    const session = await fetch('/api/session', { cache: 'no-store' });
-    if (!session.ok) {
-      throw new ApiError('Could not refresh the console session.', session.status);
+    const csrf = await fetch('/api/csrf', { cache: 'no-store' });
+    if (!csrf.ok) {
+      throw new ApiError('Could not refresh the console session.', csrf.status);
     }
 
-    const body: unknown = await session.json();
+    const body: unknown = await csrf.json();
     const name = readStringField(body, 'csrf_cookie') ?? '';
     const prefix = `${name}=`;
     token =

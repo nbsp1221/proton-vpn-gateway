@@ -21,7 +21,7 @@ async def _request(args: argparse.Namespace) -> int:
                 response = await client.get("/api/gateway")
             else:
                 response = await client.patch(
-                    "/api/gateway", json={"country": args.country.upper(), "server": args.server}
+                    "/api/gateway", json={"country": args.country, "server": args.server}
                 )
     except httpx.RequestError:
         print("The VPN gateway is unavailable.", file=sys.stderr)

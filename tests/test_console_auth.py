@@ -102,12 +102,20 @@ async def test_console_proxies_gateway_routes_only_after_unlock(
     monkeypatch.chdir(tmp_path)
     (tmp_path / "public").mkdir()
     requests: list[httpx.Request] = []
+    offline = False
+    provider_error = False
 
     def gateway(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         assert "cookie" not in request.headers
+        if offline:
+            raise httpx.ConnectError("Gateway unavailable", request=request)
         if request.url.path == "/api/session":
+            if provider_error:
+                return httpx.Response(500, json={"detail": "Provider session could not be read."})
             return httpx.Response(200, json={"phase": "authenticated"})
+        if request.url.path == "/api/tailnet/advertise":
+            return httpx.Response(200, json={"saved": True})
         return httpx.Response(409, json={"detail": "test upstream detail"})
 
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(gateway), base_url="http://gateway")
@@ -131,6 +139,27 @@ async def test_console_proxies_gateway_routes_only_after_unlock(
         assert result.json() == {"detail": "test upstream detail"}
         assert [request.url.path for request in requests] == ["/api/session", "/api/gateway"]
         assert requests[-1].content == b'{"mode":"off"}'
+
+        advertised = await client.post(
+            "/api/tailnet/advertise", json={"enabled": True}, headers=headers
+        )
+        assert advertised.status_code == 200 and advertised.json() == {"saved": True}
+        assert requests[-1].url.path == "/api/tailnet/advertise"
+        count = len(requests)
+        assert (await client.patch("/api/gateway", json={}, headers=headers)).status_code == 405
+        assert (await client.get("/api/%2e%2e/health")).status_code == 404
+        assert len(requests) == count
+
+        provider_error = True
+        failed = await client.get("/api/session")
+        assert failed.status_code == 500
+        assert failed.json() == {"detail": "Provider session could not be read."}
+        offline = True
+        assert (await client.get("/api/session")).status_code == 503
+        assert (await client.get("/api/csrf")).json() == {"csrf_cookie": csrf_name}
+        locked_again = await client.post("/api/session/logout", json={}, headers=headers)
+        assert locked_again.json() == {"unlocked": False}
+        assert (await client.get("/api/session")).json()["phase"] == "locked"
 
 
 def test_installation_token_creates_atomically_and_rejects_empty_file(
