@@ -141,6 +141,20 @@ async def guard(ready: bool = False, proxy: bool = False) -> None:
     await run("nft", "-f", "-", stdin=ruleset(ready=ready, proxy=proxy))
 
 
+async def stop_engine(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+
+    with suppress(ProcessLookupError):
+        process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), ENGINE_STOP_TIMEOUT)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+
 def engine_config(endpoint: dict[str, Any] | None) -> dict[str, Any]:
     vpn = endpoint is not None
     tag = "proton" if vpn else "wan"
@@ -262,6 +276,7 @@ class Gateway:
     def __init__(self, holder: Any, lock: asyncio.Lock) -> None:
         self.holder = holder
         self.lock = lock
+        self.firewall_lock = asyncio.Lock()
         self.policy = Policy()
 
         self.process: asyncio.subprocess.Process | None = None
@@ -296,13 +311,36 @@ class Gateway:
     def _route_ready(self, phase: str) -> bool:
         return phase != "blocked" and self._is_engine_running()
 
+    async def _update_firewall(self, phase: str, proxy: bool) -> bool:
+        async with self.firewall_lock:
+            ready = self._route_ready(phase)
+            await guard(ready, proxy)
+            if ready and not self._route_ready(phase):
+                await guard()
+                return False
+            return ready
+
     async def _set_route_phase(self, phase: str) -> None:
-        ready = self._route_ready(phase)
-        await guard(ready, self.policy.proxy)
-        if phase != "blocked" and not self._route_ready(phase):
-            await guard()
+        ready = await self._update_firewall(phase, self.policy.proxy)
+        if phase != "blocked" and not ready:
             raise RuntimeError("The verified route stopped before it could open.")
         self.phase = phase
+
+    async def _close_denied_route(self, process: asyncio.subprocess.Process | None) -> None:
+        try:
+            await self._update_firewall("blocked", self.policy.proxy)
+        except Exception:
+            log.exception("Could not close the firewall after Proton denied renewal.")
+            if process is not None and process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        else:
+            if self.expiry_timer:
+                self.expiry_timer.cancel()
+                self.expiry_timer = None
+            if process is not None:
+                await stop_engine(process)
 
     def _is_policy_blocked(self, policy: Policy) -> bool:
         return policy.mode == "blocked" or (policy.mode == "off" and policy.block_off)
@@ -344,10 +382,10 @@ class Gateway:
                 # Like expiry, explicit denial must take effect even during catalog I/O.
                 self.denied_process = process
                 self.phase = "blocked"
-                if process is not None and process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        process.kill()
-                (ROOT / "verified.json").unlink(missing_ok=True)
+                try:
+                    (ROOT / "verified.json").unlink(missing_ok=True)
+                finally:
+                    await self._close_denied_route(process)
                 raise
             if isinstance(error, ProtonAPIError) and error.http_code != 429:
                 raise
@@ -393,13 +431,8 @@ class Gateway:
                 self.expiry_timer = None
             self.refresh_at = None
 
-            if self.process and self.process.returncode is None:
-                self.process.terminate()
-                try:
-                    await asyncio.wait_for(self.process.wait(), ENGINE_STOP_TIMEOUT)
-                except TimeoutError:
-                    self.process.kill()
-                    await self.process.wait()
+            if self.process:
+                await stop_engine(self.process)
 
             self.process = None
             self.denied_process = None
@@ -1051,11 +1084,11 @@ class Gateway:
 
     async def _apply_non_route_change(self, data: Policy) -> dict[str, Any]:
         if self.policy.proxy != data.proxy:
-            await guard(self._route_ready(self.phase), data.proxy)
+            await self._update_firewall(self.phase, data.proxy)
             try:
                 write_json(POLICY, asdict(data))
             except OSError:
-                await guard(self._route_ready(self.phase), self.policy.proxy)
+                await self._update_firewall(self.phase, self.policy.proxy)
                 raise
             self.policy = data
         elif self.policy.block_off != data.block_off or not POLICY.exists():

@@ -151,8 +151,9 @@ async def test_health_check_closes_both_ingresses_while_api_waits(
     assert gw.phase == "blocked"
 
 
+@pytest.mark.parametrize("firewall_fails", [False, True])
 async def test_denied_background_renewal_closes_route_and_clears_verified_profile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, firewall_fails: bool
 ) -> None:
     class AccessDenied(Exception):
         http_code = 401
@@ -163,7 +164,7 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
     gw.process = process
     gw.phase = "vpn"
     gw.active_profile = tmp_path
-    gw.refresh_at = time()
+    gw.schedule_certificate({"refresh": time(), "expires": time() + 60})
     gw.next_health = float("inf")
     verified = tmp_path / "verified.json"
     wireguard.write_json(tmp_path / "lease.json", {"expires": time() + 60})
@@ -172,23 +173,39 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
     monkeypatch.setattr(gateway, "CONFIG", tmp_path / "engine.json")
     monkeypatch.setattr(gateway, "ProtonAPIError", AccessDenied)
     monkeypatch.setattr(gateway, "refresh_profile", AsyncMock(side_effect=AccessDenied()))
-    guard = AsyncMock()
+    guard = AsyncMock(side_effect=[RuntimeError("nft failed") if firewall_fails else None, None])
     monkeypatch.setattr(gateway, "guard", guard)
+
+    def stop_process() -> None:
+        guard.assert_awaited_once_with(False, True)
+        assert not verified.exists()
+        if not firewall_fails:
+            assert gw.expiry_timer is None
+        process.returncode = -9 if firewall_fails else 0
+
+    process.terminate.side_effect = stop_process
+    process.kill.side_effect = stop_process
 
     async with gw.lock:
         await gw._run_watch_cycle()
         assert gw.refresh_task is not None
         await asyncio.wait({gw.refresh_task})
-        process.kill.assert_called_once_with()
+        if firewall_fails:
+            process.terminate.assert_not_called()
+            process.kill.assert_called_once_with()
+        else:
+            process.terminate.assert_called_once_with()
+            process.kill.assert_not_called()
+            assert gw.expiry_timer is None
         assert not verified.exists() and gw.status()["phase"] == "blocked"
-        guard.assert_not_awaited()
     assert gw._next_watch_delay() == 0
     with pytest.raises(AccessDenied):
         await gw._run_watch_cycle()
 
     assert not verified.exists()
     assert gw.phase == "blocked"
-    guard.assert_awaited_once_with(False, True)
+    assert guard.await_count == 2
+    assert all(call.args == (False, True) for call in guard.await_args_list)
 
 
 async def test_denial_from_an_old_engine_cannot_stop_its_replacement(
@@ -230,5 +247,51 @@ async def test_denial_from_an_old_engine_cannot_stop_its_replacement(
 
     old_engine.kill.assert_not_called()
     new_engine.kill.assert_not_called()
+    old_engine.terminate.assert_not_called()
+    new_engine.terminate.assert_not_called()
     assert gw.status()["phase"] == "vpn"
     assert verified.exists()
+
+
+async def test_denial_waits_for_an_in_flight_firewall_update_before_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class AccessDenied(Exception):
+        http_code = 403
+
+    gw = gateway.Gateway(SimpleNamespace(session=None), asyncio.Lock())
+    gw.process = Mock(returncode=None, wait=AsyncMock())
+    gw.active_profile = tmp_path
+    wireguard.write_json(tmp_path / "lease.json", {})
+    monkeypatch.setattr(gateway, "ROOT", tmp_path)
+    monkeypatch.setattr(gateway, "ProtonAPIError", AccessDenied)
+    monkeypatch.setattr(gateway, "refresh_profile", AsyncMock(side_effect=AccessDenied()))
+
+    opening = asyncio.Event()
+    release = asyncio.Event()
+    writes = []
+
+    async def guard(ready: bool = False, proxy: bool = False) -> None:
+        if ready:
+            opening.set()
+            await release.wait()
+        writes.append(ready)
+
+    monkeypatch.setattr(gateway, "guard", guard)
+
+    async with asyncio.timeout(2):
+        update = asyncio.create_task(gw._set_route_phase("vpn"))
+        await opening.wait()
+        renewal = asyncio.create_task(gw.refresh_certificate())
+        await asyncio.sleep(0)
+        assert gw.denied_process is gw.process
+        gw.process.terminate.assert_not_called()
+        release.set()
+        with pytest.raises(RuntimeError, match="before it could open"):
+            await update
+        with pytest.raises(AccessDenied):
+            await renewal
+
+    assert writes == [True, False, False]
+    assert gw.phase == "blocked"
+    gw.process.terminate.assert_called_once_with()
