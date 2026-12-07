@@ -239,7 +239,7 @@ async def test_late_engine_failure_does_not_open_or_verify_route(
     monkeypatch.setattr(g.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     verify = AsyncMock()
     guard = AsyncMock()
-    monkeypatch.setattr(g, "verify", verify)
+    monkeypatch.setattr(g, "verify_ipv4", verify)
     monkeypatch.setattr(g, "guard", guard)
 
     gw = g.Gateway(None, asyncio.Lock())

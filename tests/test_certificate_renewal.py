@@ -130,7 +130,7 @@ async def test_health_check_closes_both_ingresses_while_api_waits(
     monkeypatch.setattr(gateway, "refresh_profile", pending_refresh)
     monkeypatch.setattr(gateway, "CONFIG", tmp_path / "engine.json")
     verify = AsyncMock(side_effect=RuntimeError("tunnel down"))
-    monkeypatch.setattr(gateway, "verify", verify)
+    monkeypatch.setattr(gateway, "verify_ipv4", verify)
     guard = AsyncMock()
     monkeypatch.setattr(gateway, "guard", guard)
 

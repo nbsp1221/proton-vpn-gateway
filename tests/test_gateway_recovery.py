@@ -13,41 +13,23 @@ from proton.session.exceptions import ProtonAPINotReachable
 from proton_vpn_gateway import gateway as g
 
 
-async def test_ipv4_fallback_waits_for_the_primary_ipv6_probe(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("results", "hosts"),
+    [([""], ["1.1.1.1"]), ([RuntimeError("TLS EOF"), ""], ["1.1.1.1", "8.8.8.8"])],
+)
+async def test_ipv4_verification_probes_only_until_success(
+    results: list[str | RuntimeError], hosts: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls = []
-    ipv6_ready = False
-
-    async def probe(host: str, *options: str) -> str:
-        nonlocal ipv6_ready
-        calls.append(host)
-        if host == "1.1.1.1":
-            raise RuntimeError("TLS EOF")
-        if host == "[2606:4700:4700::1111]":
-            await asyncio.sleep(0)
-            ipv6_ready = True
-        else:
-            assert ipv6_ready
-        return ""
-
+    probe = AsyncMock(side_effect=results)
     monkeypatch.setattr(g, "proxy_request", probe)
-    await g.verify(True)
-    assert calls == ["1.1.1.1", "[2606:4700:4700::1111]", "8.8.8.8"]
+    await g.verify_ipv4()
+    assert [call.args[0] for call in probe.await_args_list] == hosts
 
 
-@pytest.mark.parametrize("vpn", [True, False])
-async def test_failed_ipv4_still_blocks_the_route(
-    vpn: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def probe(host: str, *options: str) -> str:
-        if not host.startswith("["):
-            raise TimeoutError
-        return ""
-
-    monkeypatch.setattr(g, "proxy_request", probe)
-    with pytest.raises(RuntimeError, match="HTTPS verification"):
-        await g.verify(vpn)
+async def test_failed_ipv4_still_blocks_the_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(g, "proxy_request", AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(RuntimeError, match="IPv4 HTTPS verification"):
+        await g.verify_ipv4()
 
 
 def test_only_last_verified_entitled_profile_can_be_restored(
@@ -228,7 +210,7 @@ async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_rout
     monkeypatch.setattr(g, "ROOT", tmp_path)
     monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
     monkeypatch.setattr(g, "guard", AsyncMock())
-    monkeypatch.setattr(g, "verify", AsyncMock())
+    monkeypatch.setattr(g, "verify_ipv4", AsyncMock())
 
     gw = g.Gateway(None, asyncio.Lock())
     gw.policy = g.Policy(mode="vpn", country="NL")

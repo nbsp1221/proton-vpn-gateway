@@ -256,23 +256,14 @@ async def public_address(family: int) -> str:
         return await address(f"ipv{family}.icanhazip.com")
 
 
-async def verify(vpn: bool) -> None:
-    async def reachable(host: str) -> bool:
+async def verify_ipv4() -> None:
+    for host in ("1.1.1.1", "8.8.8.8"):
         try:
             await proxy_request(host, "--head", "--output", "/dev/null")
         except (RuntimeError, TimeoutError):
-            return False
-        return True
-
-    targets = [("1.1.1.1", "8.8.8.8")]
-    if vpn:
-        targets.append(("[2606:4700:4700::1111]", "[2001:4860:4860::8888]"))
-
-    # Finish the primary round before spending either family's fallback on a new tunnel.
-    primary = await asyncio.gather(*(reachable(host) for host, _ in targets))
-    fallbacks = [backup for (_, backup), ok in zip(targets, primary, strict=True) if not ok]
-    if not all(await asyncio.gather(*(reachable(host) for host in fallbacks))):
-        raise RuntimeError("The route did not pass HTTPS verification.")
+            continue
+        return
+    raise RuntimeError("The route did not pass IPv4 HTTPS verification.")
 
 
 class Gateway:
@@ -897,7 +888,7 @@ class Gateway:
                 entry_ip = endpoint["peers"][0]["address"]
 
             try:
-                await verify(endpoint is not None)
+                await verify_ipv4()
             except (RuntimeError, TimeoutError):
                 connectivity_failed = True
                 failure_message = "Route verification failed. Client traffic is blocked."
@@ -947,14 +938,14 @@ class Gateway:
         vpn = self.policy.mode == "vpn"
 
         try:
-            await verify(vpn)
+            await verify_ipv4()
             return True
         except Exception:
             self.message = "Checking the route again. Client traffic is blocked."
 
         try:
             await self._set_route_phase("blocked")
-            await verify(vpn)
+            await verify_ipv4()
             await self._set_route_phase("vpn" if vpn else "direct")
         except Exception:
             if self.name:

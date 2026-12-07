@@ -41,8 +41,8 @@
 ## Features
 
 - **Shared Tunnel, Dual Entry Points** — Route whole devices via a **Tailscale exit node** and individual apps via an **HTTP proxy** (`:8888`) through the same Proton VPN tunnel, toggled independently without restarting the VPN.
-- **Fail-Closed by Default** — Starts with all client traffic blocked. Any route fault blocks forwarding via `nftables` until connectivity is verified again; optionally keep traffic blocked even when VPN is intentionally turned off.
-- **Dual-Stack WireGuard on `sing-box`** — Native IPv4 and IPv6 egress verified over HTTPS before client traffic opens, with private-network destination blocking (`ip_is_private`) and explicit Proton tunnel DNS (`10.2.0.1:53`) support.
+- **Fail-Closed by Default** — Starts with all client traffic blocked. If IPv4 connectivity verification fails, `nftables` blocks forwarding until the route is verified again. You can also keep traffic blocked when intentionally turning off the VPN.
+- **Dual-Stack WireGuard on `sing-box`** — Supports IPv4 and IPv6 through the VPN tunnel, blocks private-network destinations (`ip_is_private`), and uses Proton tunnel DNS (`10.2.0.1:53`).
 - **Official Proton Linux SDK** — Sign in with your Proton account and 2FA right from the web console. Issues per-route persistent WireGuard certificates, renews them automatically without dropping active connections, and revokes keys cleanly on switch or sign-out.
 - **Smart Server Directory & Load Rebalancing** — Filter eligible dual-stack servers by country, search query, and Proton 3-tier load (`1–75% Low`, `76–90% Medium`, `91–100% High`). Pin a specific server or stay on automatic Proton recommendation with overload rebalancing.
 - **Modern Bilingual Web Console** — Loopback-bound by default, protected by a per-installation admin token, CSRF tokens, and `__Host-` session cookies. Ships in **English** and **한국어** with **Light** and **Dark** themes.
@@ -212,7 +212,7 @@ Omit the server name to use automatic selection within the country. Quote the na
 
 ### Verification, Recovery & Certificate Renewal
 
-- Before opening client traffic (and every 60 seconds while healthy), the gateway verifies HTTPS connectivity through `sing-box` — IPv4 + IPv6 in VPN mode, IPv4 in direct mode (Cloudflare primary, Google fallback). Two consecutive failures stop the engine and keep clients blocked until recovery succeeds.
+- Before opening client traffic and every 60 seconds while healthy, the gateway verifies IPv4 HTTPS through `sing-box` (Cloudflare first, Google as a fallback). The first failed check blocks client traffic. A second failure stops the engine and starts recovery. In VPN mode, IPv6 stays on the tunnel and an IPv6-only outage leaves working IPv4 traffic available.
 - When Proton refreshes server loads and the active automatic server reaches `≥ 91%` load, the gateway switches only if another eligible server in the same country has a lower score and `≤ 90%` load.
 - Active Proton WireGuard certificates are renewed at Proton's scheduled refresh time using the same key so live connections stay open. Expired certificates stop the tunnel until a verified connection is re-established.
 
