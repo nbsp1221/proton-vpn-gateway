@@ -201,7 +201,7 @@ vpn.example.com {
 
 ### 데이터 영속성 및 삭제
 
-- Proton 세션·정책·토큰·인증서는 `account` 볼륨에, Tailscale 노드 식별 정보는 `ts-state` 볼륨에 저장됩니다. 업그레이드 시 동일한 Compose 프로젝트명과 볼륨을 유지하면 두 상태가 그대로 보존됩니다.
+- Proton 세션·정책·인증서는 `account` 볼륨에, 콘솔 관리자 토큰은 `console-state` 볼륨에, Tailscale 노드 식별 정보는 `ts-state` 볼륨에 저장됩니다. 업그레이드 시 동일한 Compose 프로젝트명과 볼륨을 유지하면 이 데이터가 보존됩니다.
 - 완전히 삭제하려면 콘솔 **설정**에서 Proton 로그아웃(발급 인증서 폐기) 후 [Tailscale Machines](https://login.tailscale.com/admin/machines)에서 노드를 제거하고 아래 명령을 실행합니다.
 
 ```sh
