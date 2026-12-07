@@ -46,6 +46,7 @@ ENGINE_STOP_TIMEOUT = 10  # sing-box CLI FatalStopTimeout
 _ENGINE_READY_TIMEOUT = 5
 _ENGINE_READY_INTERVAL = 0.1
 _ENGINE_API_PORT = 17898
+_VPN_STARTUP_RETRY_WINDOW = 8
 _OVERLOAD_THRESHOLD = 91
 _REBALANCE_MAX_LOAD = 90
 
@@ -264,6 +265,19 @@ async def verify_ipv4() -> None:
             continue
         return
     raise RuntimeError("The route did not pass IPv4 HTTPS verification.")
+
+
+async def verify_vpn_startup() -> None:
+    try:
+        await verify_ipv4()
+    except RuntimeError:
+        # A new tunnel can exchange WireGuard packets before passing an HTTPS probe.
+        async with asyncio.timeout(_VPN_STARTUP_RETRY_WINDOW):
+            while True:
+                await asyncio.sleep(1)
+                with suppress(RuntimeError):
+                    await verify_ipv4()
+                    return
 
 
 class Gateway:
@@ -888,7 +902,10 @@ class Gateway:
                 entry_ip = endpoint["peers"][0]["address"]
 
             try:
-                await verify_ipv4()
+                if endpoint is None:
+                    await verify_ipv4()
+                else:
+                    await verify_vpn_startup()
             except (RuntimeError, TimeoutError):
                 connectivity_failed = True
                 failure_message = "Route verification failed. Client traffic is blocked."

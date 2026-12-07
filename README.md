@@ -212,7 +212,7 @@ Omit the server name to use automatic selection within the country. Quote the na
 
 ### Verification, Recovery & Certificate Renewal
 
-- Before opening client traffic and every 60 seconds while healthy, the gateway verifies IPv4 HTTPS through `sing-box` (Cloudflare first, Google as a fallback). The first failed check blocks client traffic. A second failure stops the engine and starts recovery. In VPN mode, IPv6 stays on the tunnel and an IPv6-only outage leaves working IPv4 traffic available.
+- Before opening client traffic and every 60 seconds while healthy, the gateway verifies IPv4 HTTPS through `sing-box` (Cloudflare first, Google as a fallback). At VPN startup, if both checks fail, the gateway keeps traffic blocked and rechecks the same tunnel for up to 8 seconds. On an active route, the first failed check blocks client traffic and a second failure stops the engine and starts recovery. In VPN mode, IPv6 stays on the tunnel and an IPv6-only outage leaves working IPv4 traffic available.
 - When Proton refreshes server loads and the active automatic server reaches `≥ 91%` load, the gateway switches only if another eligible server in the same country has a lower score and `≤ 90%` load.
 - Active Proton WireGuard certificates are renewed at Proton's scheduled refresh time using the same key so live connections stay open. Expired certificates stop the tunnel until a verified connection is re-established.
 

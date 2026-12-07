@@ -32,6 +32,28 @@ async def test_failed_ipv4_still_blocks_the_route(monkeypatch: pytest.MonkeyPatc
         await g.verify_ipv4()
 
 
+async def test_vpn_startup_rechecks_after_a_transient_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = AsyncMock(side_effect=[RuntimeError("TLS EOF"), None])
+    monkeypatch.setattr(g, "verify_ipv4", probe)
+
+    await g.verify_vpn_startup()
+
+    assert probe.await_count == 2
+
+
+async def test_vpn_startup_stops_waiting_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = AsyncMock(side_effect=RuntimeError("TLS EOF"))
+    monkeypatch.setattr(g, "verify_ipv4", probe)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 0.01)
+
+    with pytest.raises(TimeoutError):
+        await g.verify_vpn_startup()
+
+    probe.assert_awaited_once_with()
+
+
 def test_only_last_verified_entitled_profile_can_be_restored(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
