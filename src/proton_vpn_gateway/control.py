@@ -92,16 +92,7 @@ async def servers() -> list[Server]:
         if phase() != "authenticated":
             raise HTTPException(status_code=401, detail="Sign in to Proton first.")
 
-        session = holder.session
-        if not session.vpn_account:
-            await session.fetch_session_data()
-
-        catalog = session.server_list
-        if catalog is None or catalog.expired:
-            catalog = await session.fetch_server_list()
-        if catalog.loads_expired:
-            catalog = await session.update_server_loads()
-
+        catalog = await gateway.catalog()
         return [
             Server(
                 server.name,
