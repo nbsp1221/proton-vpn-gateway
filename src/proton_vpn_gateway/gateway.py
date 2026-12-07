@@ -141,12 +141,15 @@ async def guard(ready: bool = False, proxy: bool = False) -> None:
     await run("nft", "-f", "-", stdin=ruleset(ready=ready, proxy=proxy))
 
 
-async def stop_engine(process: asyncio.subprocess.Process) -> None:
+def terminate_engine(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.terminate()
+
+
+async def wait_for_engine_stop(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
         return
-
-    with suppress(ProcessLookupError):
-        process.terminate()
     try:
         await asyncio.wait_for(process.wait(), ENGINE_STOP_TIMEOUT)
     except TimeoutError:
@@ -327,6 +330,11 @@ class Gateway:
         self.phase = phase
 
     async def _close_denied_route(self, process: asyncio.subprocess.Process | None) -> None:
+        stopped = None
+        if process is not None:
+            # Start teardown before a pending firewall update can finish opening the proxy.
+            terminate_engine(process)
+            stopped = asyncio.create_task(wait_for_engine_stop(process))
         try:
             await self._update_firewall("blocked", self.policy.proxy)
         except Exception:
@@ -334,13 +342,13 @@ class Gateway:
             if process is not None and process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.kill()
-                await process.wait()
         else:
             if self.expiry_timer:
                 self.expiry_timer.cancel()
                 self.expiry_timer = None
-            if process is not None:
-                await stop_engine(process)
+        finally:
+            if stopped is not None:
+                await stopped
 
     def _is_policy_blocked(self, policy: Policy) -> bool:
         return policy.mode == "blocked" or (policy.mode == "off" and policy.block_off)
@@ -432,7 +440,8 @@ class Gateway:
             self.refresh_at = None
 
             if self.process:
-                await stop_engine(self.process)
+                terminate_engine(self.process)
+                await wait_for_engine_stop(self.process)
 
             self.process = None
             self.denied_process = None

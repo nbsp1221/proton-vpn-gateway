@@ -176,25 +176,27 @@ async def test_denied_background_renewal_closes_route_and_clears_verified_profil
     guard = AsyncMock(side_effect=[RuntimeError("nft failed") if firewall_fails else None, None])
     monkeypatch.setattr(gateway, "guard", guard)
 
-    def stop_process() -> None:
-        guard.assert_awaited_once_with(False, True)
+    def terminate_process() -> None:
+        guard.assert_not_awaited()
         assert not verified.exists()
         if not firewall_fails:
-            assert gw.expiry_timer is None
-        process.returncode = -9 if firewall_fails else 0
+            process.returncode = 0
 
-    process.terminate.side_effect = stop_process
-    process.kill.side_effect = stop_process
+    def kill_process() -> None:
+        guard.assert_awaited_once_with(False, True)
+        process.returncode = -9
+
+    process.terminate.side_effect = terminate_process
+    process.kill.side_effect = kill_process
 
     async with gw.lock:
         await gw._run_watch_cycle()
         assert gw.refresh_task is not None
         await asyncio.wait({gw.refresh_task})
+        process.terminate.assert_called_once_with()
         if firewall_fails:
-            process.terminate.assert_not_called()
             process.kill.assert_called_once_with()
         else:
-            process.terminate.assert_called_once_with()
             process.kill.assert_not_called()
             assert gw.expiry_timer is None
         assert not verified.exists() and gw.status()["phase"] == "blocked"
@@ -253,7 +255,7 @@ async def test_denial_from_an_old_engine_cannot_stop_its_replacement(
     assert verified.exists()
 
 
-async def test_denial_waits_for_an_in_flight_firewall_update_before_stopping(
+async def test_denial_stops_engine_before_an_in_flight_firewall_update_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class AccessDenied(Exception):
@@ -285,7 +287,7 @@ async def test_denial_waits_for_an_in_flight_firewall_update_before_stopping(
         renewal = asyncio.create_task(gw.refresh_certificate())
         await asyncio.sleep(0)
         assert gw.denied_process is gw.process
-        gw.process.terminate.assert_not_called()
+        gw.process.terminate.assert_called_once_with()
         release.set()
         with pytest.raises(RuntimeError, match="before it could open"):
             await update
