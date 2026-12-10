@@ -35,7 +35,7 @@ describe('request', () => {
     const result = await request<{ unlocked: boolean }>('session/login', { token: 'abc' });
 
     expect(result).toEqual({ unlocked: true });
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/session', { cache: 'no-store' });
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/csrf', { cache: 'no-store' });
     expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/session/login', {
       method: 'POST',
       headers: {

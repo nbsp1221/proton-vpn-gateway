@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from proton.session.exceptions import ProtonAPINotReachable
@@ -13,41 +13,101 @@ from proton.session.exceptions import ProtonAPINotReachable
 from proton_vpn_gateway import gateway as g
 
 
-async def test_ipv4_fallback_waits_for_the_primary_ipv6_probe(
+@pytest.mark.parametrize(
+    ("results", "hosts"),
+    [([""], ["1.1.1.1"]), ([RuntimeError("TLS EOF"), ""], ["1.1.1.1", "8.8.8.8"])],
+)
+async def test_ipv4_verification_probes_only_until_success(
+    results: list[str | RuntimeError], hosts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = AsyncMock(side_effect=results)
+    monkeypatch.setattr(g, "proxy_request", probe)
+    await g.verify_ipv4()
+    assert [call.args[0] for call in probe.await_args_list] == hosts
+
+
+async def test_failed_ipv4_still_blocks_the_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(g, "proxy_request", AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(RuntimeError, match="IPv4 HTTPS verification"):
+        await g.verify_ipv4()
+
+
+async def test_vpn_startup_rechecks_after_a_transient_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = []
-    ipv6_ready = False
-
-    async def probe(host: str, *options: str) -> str:
-        nonlocal ipv6_ready
-        calls.append(host)
-        if host == "1.1.1.1":
-            raise RuntimeError("TLS EOF")
-        if host == "[2606:4700:4700::1111]":
-            await asyncio.sleep(0)
-            ipv6_ready = True
-        else:
-            assert ipv6_ready
-        return ""
-
+    probe = AsyncMock(side_effect=[RuntimeError("TLS EOF"), RuntimeError("TLS EOF"), ""])
     monkeypatch.setattr(g, "proxy_request", probe)
-    await g.verify(True)
-    assert calls == ["1.1.1.1", "[2606:4700:4700::1111]", "8.8.8.8"]
+
+    await g.verify_vpn_startup()
+
+    assert [call.args[0] for call in probe.await_args_list] == ["1.1.1.1", "8.8.8.8", "1.1.1.1"]
 
 
-@pytest.mark.parametrize("vpn", [True, False])
-async def test_failed_ipv4_still_blocks_the_route(
-    vpn: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("winner", ["1.1.1.1", "8.8.8.8"])
+async def test_vpn_startup_waits_for_either_probe_and_cancels_the_other(
+    winner: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    calls: list[str] = []
+    cancelled: list[str] = []
+    fallback_started = asyncio.Event()
+
     async def probe(host: str, *options: str) -> str:
-        if not host.startswith("["):
-            raise TimeoutError
+        calls.append(host)
+        if len(calls) <= 2:
+            raise RuntimeError("Tunnel is starting")
+        if host == "8.8.8.8":
+            fallback_started.set()
+        if host == winner:
+            await fallback_started.wait()
+            return ""
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
         return ""
 
     monkeypatch.setattr(g, "proxy_request", probe)
-    with pytest.raises(RuntimeError, match="HTTPS verification"):
-        await g.verify(vpn)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 3)
+
+    await g.verify_vpn_startup()
+
+    assert calls == ["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8"]
+    assert cancelled == [host for host in ("1.1.1.1", "8.8.8.8") if host != winner]
+
+
+@pytest.mark.parametrize("winner", ["1.1.1.1", "8.8.8.8"])
+async def test_vpn_startup_retries_failed_probe_while_other_is_pending(
+    winner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    async def probe(host: str, *options: str) -> str:
+        calls.append(host)
+        if len(calls) <= 2 or (host == winner and calls.count(host) == 2):
+            raise RuntimeError("Tunnel is starting")
+        if host != winner:
+            await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(g, "proxy_request", probe)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 4)
+
+    await g.verify_vpn_startup()
+
+    assert calls == ["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8", winner]
+
+
+async def test_vpn_startup_stops_waiting_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = AsyncMock(side_effect=RuntimeError("TLS EOF"))
+    monkeypatch.setattr(g, "verify_ipv4", probe)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 0.01)
+
+    with pytest.raises(TimeoutError):
+        await g.verify_vpn_startup()
+
+    probe.assert_awaited_once_with()
 
 
 def test_only_last_verified_entitled_profile_can_be_restored(
@@ -228,7 +288,7 @@ async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_rout
     monkeypatch.setattr(g, "ROOT", tmp_path)
     monkeypatch.setattr(g, "POLICY", tmp_path / "policy.json")
     monkeypatch.setattr(g, "guard", AsyncMock())
-    monkeypatch.setattr(g, "verify", AsyncMock())
+    monkeypatch.setattr(g, "verify_ipv4", AsyncMock())
 
     gw = g.Gateway(None, asyncio.Lock())
     gw.policy = g.Policy(mode="vpn", country="NL")
@@ -236,6 +296,7 @@ async def test_recovery_preserves_reviewed_loads_until_the_operator_changes_rout
 
     monkeypatch.setattr(gw, "stop", AsyncMock())
     monkeypatch.setattr(gw, "_start_engine", AsyncMock())
+    gw.process = Mock(returncode=None)
     monkeypatch.setattr(gw, "fetch_addresses", AsyncMock())
     endpoint = {"peers": [{"address": "192.0.2.1"}]}
     monkeypatch.setattr(

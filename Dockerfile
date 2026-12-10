@@ -36,7 +36,9 @@ RUN --mount=from=uv,source=/uv,target=/bin/uv \
     uv venv --python /usr/bin/python3 --system-site-packages /opt/venv \
     && uv sync --locked --no-dev --no-install-project
 
-RUN useradd --create-home --uid 1000 gateway
+RUN useradd --create-home --uid 1000 gateway \
+    && install -d -m 0700 -o gateway -g gateway \
+        /home/gateway/.config /home/gateway/.config/gateway /run/gateway
 
 FROM --platform=$BUILDPLATFORM node:24-alpine AS ui
 
@@ -77,13 +79,14 @@ COPY src/ ./src/
 RUN --mount=from=uv,source=/uv,target=/bin/uv \
     uv sync --locked --no-dev --no-editable
 
-COPY --chmod=755 docker/console-start.sh /usr/local/bin/console-start
+COPY --chmod=755 docker/gateway-start.sh /usr/local/bin/gateway-start
 COPY --chmod=755 docker/gateway-access /usr/local/bin/gateway
 COPY --from=ui /web/dist ./public
 COPY LICENSE THIRD_PARTY.md /usr/share/doc/proton-vpn-gateway/
 COPY licenses/ /usr/share/doc/proton-vpn-gateway/licenses/
 
-ENV HOME=/home/gateway
+ENV HOME=/home/gateway \
+    PYTHONDONTWRITEBYTECODE=1
 
 LABEL org.opencontainers.image.title="Proton VPN Gateway" \
       org.opencontainers.image.description="Self-hosted Proton VPN gateway and web console for a Tailscale exit node and HTTP proxy" \
@@ -92,6 +95,6 @@ LABEL org.opencontainers.image.title="Proton VPN Gateway" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS --max-time 3 http://127.0.0.1:8080/api/session >/dev/null || exit 1
+    CMD curl -fsS --max-time 3 --unix-socket /run/gateway/control.sock http://gateway/health >/dev/null || exit 1
 
-CMD ["/bin/sh", "/usr/local/bin/console-start"]
+CMD ["/bin/sh", "/usr/local/bin/gateway-start"]

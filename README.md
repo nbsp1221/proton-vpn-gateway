@@ -41,8 +41,8 @@
 ## Features
 
 - **Shared Tunnel, Dual Entry Points** — Route whole devices via a **Tailscale exit node** and individual apps via an **HTTP proxy** (`:8888`) through the same Proton VPN tunnel, toggled independently without restarting the VPN.
-- **Fail-Closed by Default** — Starts with all client traffic blocked. Any route fault blocks forwarding via `nftables` until connectivity is verified again; optionally keep traffic blocked even when VPN is intentionally turned off.
-- **Dual-Stack WireGuard on `sing-box`** — Native IPv4 and IPv6 egress verified over HTTPS before client traffic opens, with private-network destination blocking (`ip_is_private`) and explicit Proton tunnel DNS (`10.2.0.1:53`) support.
+- **Fail-Closed by Default** — Starts with all client traffic blocked. If IPv4 connectivity verification fails, `nftables` blocks forwarding until the route is verified again. You can also keep traffic blocked when intentionally turning off the VPN.
+- **Dual-Stack WireGuard on `sing-box`** — Supports IPv4 and IPv6 through the VPN tunnel, blocks private-network destinations (`ip_is_private`), and uses Proton tunnel DNS (`10.2.0.1:53`).
 - **Official Proton Linux SDK** — Sign in with your Proton account and 2FA right from the web console. Issues per-route persistent WireGuard certificates, renews them automatically without dropping active connections, and revokes keys cleanly on switch or sign-out.
 - **Smart Server Directory & Load Rebalancing** — Filter eligible dual-stack servers by country, search query, and Proton 3-tier load (`1–75% Low`, `76–90% Medium`, `91–100% High`). Pin a specific server or stay on automatic Proton recommendation with overload rebalancing.
 - **Modern Bilingual Web Console** — Loopback-bound by default, protected by a per-installation admin token, CSRF tokens, and `__Host-` session cookies. Ships in **English** and **한국어** with **Light** and **Dark** themes.
@@ -79,10 +79,14 @@ flowchart LR
             Tailscaled["tailscaled + serve :8888<br/>(policy routing table 123)"]
         end
 
-        subgraph Console["console container"]
+        subgraph Gateway["gateway container"]
             NFT["nftables fail-closed<br/>(transit ↔ sbtun)"]
             SingBox["sing-box<br/>(HTTP :8888 + TUN sbtun + DNS)"]
-            Litestar["Litestar Console + Web UI<br/>(127.0.0.1:9180)"]
+            Control["Local control socket<br/>(policy, certificates, recovery)"]
+        end
+
+        subgraph Console["console container"]
+            Litestar["Admin Web UI<br/>(127.0.0.1:9180)"]
         end
     end
 
@@ -93,7 +97,8 @@ flowchart LR
     AppClient -->|"127.0.0.1:8888 / tailnet:8888"| SingBox
     Tailscaled -->|"transit bridge (no host NAT)"| NFT
     NFT --> SingBox
-    Litestar -. "manages policy & certs" .-> SingBox
+    Litestar -. "Unix socket" .-> Control
+    Control -. "applies policy" .-> SingBox
     SingBox -->|"VPN mode (IPv4 + IPv6)"| Proton
     SingBox -. "Direct mode (optional)" .-> WAN
 ```
@@ -157,7 +162,7 @@ vpn.example.com {
 }
 ```
 
-> Once `CONSOLE_URL` is set to your HTTPS origin, open that HTTPS URL in the browser instead of `http://127.0.0.1:9180/`. Keep `console`'s `default` network `gw_priority: 1` intact so container egress always uses the default uplink rather than the proxy network.
+> Once `CONSOLE_URL` is set, open that HTTPS URL in the browser.
 
 </details>
 
@@ -182,10 +187,22 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize
 | `PROXY_BIND` | `127.0.0.1` | Host IPv4 bind address for the app HTTP proxy (`0.0.0.0` exposes on all interfaces without auth) |
 | `PROXY_PORT` | `8888` | Host port for the app HTTP proxy (tailnet proxy always listens on `8888`) |
 | `TS_HOSTNAME` | `vpn-gateway` | Tailscale node hostname shown in your tailnet |
-| `TRANSIT_PREFIX` | `172.30.248` | Internal IPv4 `/28` prefix for `console ↔ tailscale` transit |
-| `TRANSIT_PREFIX6` | `fd48:7076:6700:1` | Internal IPv6 `/64` prefix for `console ↔ tailscale` transit |
+| `TRANSIT_PREFIX` | `172.30.248` | Internal IPv4 `/28` prefix for `gateway ↔ tailscale` transit |
+| `TRANSIT_PREFIX6` | `fd48:7076:6700:1` | Internal IPv6 `/64` prefix for `gateway ↔ tailscale` transit |
 
 ## Operation
+
+### Operate without the web console
+
+After signing in to Proton, you can stop the console and continue using the exit node and app proxy. Use the local CLI from the gateway container to inspect or change the route.
+
+```sh
+docker compose exec gateway gateway status
+docker compose exec gateway gateway connect JP
+docker compose exec gateway gateway connect JP 'JP#160'
+```
+
+Omit the server name to use automatic selection within the country. Quote the name when pinning a server. The gateway restores the saved route after a restart, and both client paths stay blocked until the route is verified.
 
 ### Routing & DNS
 
@@ -195,13 +212,13 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` to customize
 
 ### Verification, Recovery & Certificate Renewal
 
-- Before opening client traffic (and every 60 seconds while healthy), the gateway verifies HTTPS connectivity through `sing-box` — IPv4 + IPv6 in VPN mode, IPv4 in direct mode (Cloudflare primary, Google fallback). Two consecutive failures stop the engine and keep clients blocked until recovery succeeds.
+- Before opening client traffic and every 60 seconds while healthy, the gateway verifies IPv4 HTTPS through `sing-box` (Cloudflare first, Google as a fallback). At VPN startup, if both checks fail, the gateway keeps traffic blocked and rechecks the same tunnel for up to 8 seconds. On an active route, the first failed check blocks client traffic and a second failure stops the engine and starts recovery. In VPN mode, IPv6 stays on the tunnel and an IPv6-only outage leaves working IPv4 traffic available.
 - When Proton refreshes server loads and the active automatic server reaches `≥ 91%` load, the gateway switches only if another eligible server in the same country has a lower score and `≤ 90%` load.
 - Active Proton WireGuard certificates are renewed at Proton's scheduled refresh time using the same key so live connections stay open. Expired certificates stop the tunnel until a verified connection is re-established.
 
 ### Persistence & Uninstall
 
-- Compose stores the Proton session, route policy, admin token, and active certificate in the `account` volume, and the Tailscale node identity in `ts-state`. Keeping the same Compose project name and volumes across upgrades preserves both.
+- Compose stores the Proton session, route policy, and active certificate in `account`, the admin token in `console-state`, and the Tailscale node identity in `ts-state`. Keep the same Compose project name and volumes to preserve them.
 - To uninstall cleanly, sign out of Proton in **Settings** (revoking issued route certificates), remove the node in [Tailscale Machines](https://login.tailscale.com/admin/machines), and run:
 
 ```sh

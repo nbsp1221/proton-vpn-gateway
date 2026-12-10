@@ -43,7 +43,7 @@ docker compose exec -T console gateway access \
   | curl -fsS "${headers[@]}" -d @- "$base/api/session/login" \
   | jq -e '.unlocked' >/dev/null
 
-curl -fsS -b cookies "$base/api/gateway" > gateway.json
+curl -fsS --retry 15 --retry-all-errors --retry-delay 1 -b cookies "$base/api/gateway" > gateway.json
 jq -e '.phase == "blocked" and .policy.proxy == false' gateway.json >/dev/null
 
 if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 https://1.1.1.1 -o /dev/null; then
@@ -57,13 +57,23 @@ jq '.policy + { mode: "off", block_off: false, proxy: true }' gateway.json \
 
 curl -fsS --noproxy '' --proxy "$proxy" --max-time 10 https://1.1.1.1 -o /dev/null
 
-# Verify direct-mode proxy rejects private destinations behind the gateway.
-if curl -fsS --noproxy '' --proxy "$proxy" --max-time 3 http://127.0.0.1:8080/api/session -o /dev/null; then
+# Check a private destination that answers directly from the gateway namespace.
+console_ip=$(docker compose exec -T gateway getent ahostsv4 console | awk 'NR == 1 { print $1 }')
+test -n "$console_ip"
+private_target="http://$console_ip:8080/api/session"
+host_header='Host: 127.0.0.1:8080'
+docker compose exec -T gateway curl -fsS --noproxy '*' -H "$host_header" --max-time 3 "$private_target" -o /dev/null
+if curl -fsS --noproxy '' --proxytunnel --proxy "$proxy" -H "$host_header" --max-time 3 "$private_target" -o /dev/null; then
   echo "Direct proxy reached a private destination behind the gateway" >&2
   exit 1
 fi
 
-# Verify an off-subnet IPv4 HTTPS request traverses the transit bridge from tailscale through console.
+# Verify the CLI and traffic work while the console is stopped.
+docker compose stop console
+docker compose exec -T gateway gateway status | jq -e '.phase == "direct" and .policy.proxy' >/dev/null
+curl -fsS --noproxy '' --proxy "$proxy" --max-time 10 https://1.1.1.1 -o /dev/null
+
+# Verify an off-subnet IPv4 HTTPS request traverses the transit bridge from tailscale through gateway.
 docker compose exec -T tailscale sh -eu -c '
   transit_if=$(ip -4 -o route get "$TRANSIT_GATEWAY" | awk "{ for (i = 1; i <= NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit } }")
   ip route replace 1.1.1.1/32 via "$TRANSIT_GATEWAY" dev "$transit_if"

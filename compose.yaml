@@ -1,6 +1,32 @@
 services:
   console:
-    image: ghcr.io/nbsp1221/proton-vpn-gateway:${GATEWAY_VERSION:-0.2.0}
+    image: &gateway-image ghcr.io/nbsp1221/proton-vpn-gateway:${GATEWAY_VERSION:-0.2.0}
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    command: ["/opt/venv/bin/uvicorn", "proton_vpn_gateway.app:create_app", "--factory",
+              "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    environment:
+      CONSOLE_URL: ${CONSOLE_URL:-http://127.0.0.1:${CONSOLE_PORT:-9180}}
+      CONSOLE_SESSION_MAX_AGE_SECONDS:
+    volumes:
+      - console-state:/home/gateway/.config/gateway
+      - gateway-socket:/run/gateway:ro
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-9180}:8080"
+    networks:
+      default:
+        gw_priority: 1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/api/session"]
+
+  gateway:
+    image: *gateway-image
     restart: unless-stopped
     init: true
     cap_add:
@@ -12,8 +38,6 @@ services:
       net.ipv6.conf.all.forwarding: 1
 
     environment:
-      CONSOLE_URL: ${CONSOLE_URL:-http://127.0.0.1:${CONSOLE_PORT:-9180}}
-      CONSOLE_SESSION_MAX_AGE_SECONDS:
       PROXY_PORT: ${PROXY_PORT:-8888}
       XDG_RUNTIME_DIR: /run/user/1000
       TRANSIT_GATEWAY: ${TRANSIT_PREFIX:-172.30.248}.2
@@ -24,8 +48,8 @@ services:
     volumes:
       - account:/home/gateway
       - ts-socket:/var/run/tailscale
+      - gateway-socket:/run/gateway
     ports:
-      - "127.0.0.1:${CONSOLE_PORT:-9180}:8080"
       - "${PROXY_BIND:-127.0.0.1}:${PROXY_PORT:-8888}:8888"
 
     networks:
@@ -97,5 +121,7 @@ networks:
 
 volumes:
   account:
+  console-state:
+  gateway-socket:
   ts-state:
   ts-socket:
