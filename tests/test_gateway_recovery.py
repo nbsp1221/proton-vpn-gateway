@@ -43,6 +43,27 @@ async def test_vpn_startup_rechecks_after_a_transient_failure(
     assert probe.await_count == 2
 
 
+async def test_vpn_startup_reaches_fallback_even_when_primary_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def probe(host: str, *options: str) -> str:
+        calls.append(host)
+        if len(calls) <= 2:
+            raise RuntimeError("Tunnel is starting")
+        if host == "1.1.1.1":
+            await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(g, "proxy_request", probe)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 3)
+
+    await g.verify_vpn_startup()
+
+    assert calls == ["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8"]
+
+
 async def test_vpn_startup_stops_waiting_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     probe = AsyncMock(side_effect=RuntimeError("TLS EOF"))
     monkeypatch.setattr(g, "verify_ipv4", probe)

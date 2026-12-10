@@ -257,10 +257,11 @@ async def public_address(family: int) -> str:
         return await address(f"ipv{family}.icanhazip.com")
 
 
-async def verify_ipv4() -> None:
-    for host in ("1.1.1.1", "8.8.8.8"):
+async def verify_ipv4(*, primary_deadline: float | None = None) -> None:
+    for host, deadline in (("1.1.1.1", primary_deadline), ("8.8.8.8", None)):
         try:
-            await proxy_request(host, "--head", "--output", "/dev/null")
+            async with asyncio.timeout_at(deadline):
+                await proxy_request(host, "--head", "--output", "/dev/null")
         except (RuntimeError, TimeoutError):
             continue
         return
@@ -272,11 +273,15 @@ async def verify_vpn_startup() -> None:
         await verify_ipv4()
     except RuntimeError:
         # A new tunnel can exchange WireGuard packets before passing an HTTPS probe.
-        async with asyncio.timeout(_VPN_STARTUP_RETRY_WINDOW):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _VPN_STARTUP_RETRY_WINDOW
+        async with asyncio.timeout_at(deadline):
             while True:
                 await asyncio.sleep(1)
+                # Reserve half the remaining time for the fallback if the primary stalls.
+                primary_deadline = (loop.time() + deadline) / 2
                 with suppress(RuntimeError):
-                    await verify_ipv4()
+                    await verify_ipv4(primary_deadline=primary_deadline)
                     return
 
 
