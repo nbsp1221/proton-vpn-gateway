@@ -47,6 +47,7 @@ _ENGINE_READY_TIMEOUT = 5
 _ENGINE_READY_INTERVAL = 0.1
 _ENGINE_API_PORT = 17898
 _VPN_STARTUP_RETRY_WINDOW = 8
+_IPV4_PROBE_TARGETS = ("1.1.1.1", "8.8.8.8")
 _OVERLOAD_THRESHOLD = 91
 _REBALANCE_MAX_LOAD = 90
 
@@ -257,15 +258,35 @@ async def public_address(family: int) -> str:
         return await address(f"ipv{family}.icanhazip.com")
 
 
-async def verify_ipv4(*, primary_deadline: float | None = None) -> None:
-    for host, deadline in (("1.1.1.1", primary_deadline), ("8.8.8.8", None)):
-        try:
-            async with asyncio.timeout_at(deadline):
-                await proxy_request(host, "--head", "--output", "/dev/null")
-        except (RuntimeError, TimeoutError):
-            continue
-        return
+async def probe_ipv4(host: str) -> bool:
+    try:
+        await proxy_request(host, "--head", "--output", "/dev/null")
+    except (RuntimeError, TimeoutError):
+        return False
+    return True
+
+
+async def verify_ipv4() -> None:
+    for host in _IPV4_PROBE_TARGETS:
+        if await probe_ipv4(host):
+            return
     raise RuntimeError("The route did not pass IPv4 HTTPS verification.")
+
+
+async def retry_ipv4(fallback_delay: float) -> bool:
+    primary_host, fallback_host = _IPV4_PROBE_TARGETS
+    async with asyncio.TaskGroup() as tasks:
+        primary = tasks.create_task(probe_ipv4(primary_host))
+        await asyncio.wait((primary,), timeout=fallback_delay)
+        if primary.done() and primary.result():
+            return True
+
+        fallback = tasks.create_task(probe_ipv4(fallback_host))
+        async for probe in asyncio.as_completed((primary, fallback)):
+            if await probe:
+                (fallback if probe is primary else primary).cancel()
+                return True
+    return False
 
 
 async def verify_vpn_startup() -> None:
@@ -278,10 +299,8 @@ async def verify_vpn_startup() -> None:
         async with asyncio.timeout_at(deadline):
             while True:
                 await asyncio.sleep(1)
-                # Reserve half the remaining time for the fallback if the primary stalls.
-                primary_deadline = (loop.time() + deadline) / 2
-                with suppress(RuntimeError):
-                    await verify_ipv4(primary_deadline=primary_deadline)
+                # Give the primary a head start without ending a slow probe.
+                if await retry_ipv4((deadline - loop.time()) / 2):
                     return
 
 

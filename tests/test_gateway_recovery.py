@@ -35,25 +35,37 @@ async def test_failed_ipv4_still_blocks_the_route(monkeypatch: pytest.MonkeyPatc
 async def test_vpn_startup_rechecks_after_a_transient_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    probe = AsyncMock(side_effect=[RuntimeError("TLS EOF"), None])
-    monkeypatch.setattr(g, "verify_ipv4", probe)
+    probe = AsyncMock(side_effect=[RuntimeError("TLS EOF"), RuntimeError("TLS EOF"), ""])
+    monkeypatch.setattr(g, "proxy_request", probe)
 
     await g.verify_vpn_startup()
 
-    assert probe.await_count == 2
+    assert [call.args[0] for call in probe.await_args_list] == ["1.1.1.1", "8.8.8.8", "1.1.1.1"]
 
 
-async def test_vpn_startup_reaches_fallback_even_when_primary_stalls(
+@pytest.mark.parametrize("winner", ["1.1.1.1", "8.8.8.8"])
+async def test_vpn_startup_waits_for_either_probe_and_cancels_the_other(
+    winner: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
+    cancelled: list[str] = []
+    fallback_started = asyncio.Event()
 
     async def probe(host: str, *options: str) -> str:
         calls.append(host)
         if len(calls) <= 2:
             raise RuntimeError("Tunnel is starting")
-        if host == "1.1.1.1":
+        if host == "8.8.8.8":
+            fallback_started.set()
+        if host == winner:
+            await fallback_started.wait()
+            return ""
+        try:
             await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
         return ""
 
     monkeypatch.setattr(g, "proxy_request", probe)
@@ -62,6 +74,7 @@ async def test_vpn_startup_reaches_fallback_even_when_primary_stalls(
     await g.verify_vpn_startup()
 
     assert calls == ["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8"]
+    assert cancelled == [host for host in ("1.1.1.1", "8.8.8.8") if host != winner]
 
 
 async def test_vpn_startup_stops_waiting_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
