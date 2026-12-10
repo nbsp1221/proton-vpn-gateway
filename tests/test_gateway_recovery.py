@@ -77,6 +77,28 @@ async def test_vpn_startup_waits_for_either_probe_and_cancels_the_other(
     assert cancelled == [host for host in ("1.1.1.1", "8.8.8.8") if host != winner]
 
 
+@pytest.mark.parametrize("winner", ["1.1.1.1", "8.8.8.8"])
+async def test_vpn_startup_retries_failed_probe_while_other_is_pending(
+    winner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    async def probe(host: str, *options: str) -> str:
+        calls.append(host)
+        if len(calls) <= 2 or (host == winner and calls.count(host) == 2):
+            raise RuntimeError("Tunnel is starting")
+        if host != winner:
+            await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(g, "proxy_request", probe)
+    monkeypatch.setattr(g, "_VPN_STARTUP_RETRY_WINDOW", 4)
+
+    await g.verify_vpn_startup()
+
+    assert calls == ["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8", winner]
+
+
 async def test_vpn_startup_stops_waiting_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     probe = AsyncMock(side_effect=RuntimeError("TLS EOF"))
     monkeypatch.setattr(g, "verify_ipv4", probe)

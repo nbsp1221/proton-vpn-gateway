@@ -273,35 +273,43 @@ async def verify_ipv4() -> None:
     raise RuntimeError("The route did not pass IPv4 HTTPS verification.")
 
 
-async def retry_ipv4(fallback_delay: float) -> bool:
-    primary_host, fallback_host = _IPV4_PROBE_TARGETS
-    async with asyncio.TaskGroup() as tasks:
-        primary = tasks.create_task(probe_ipv4(primary_host))
-        await asyncio.wait((primary,), timeout=fallback_delay)
-        if primary.done() and primary.result():
-            return True
+async def retry_ipv4_probe(host: str, first_attempt: asyncio.Task[bool] | None = None) -> None:
+    if first_attempt is not None:
+        if await first_attempt:
+            return
+        await asyncio.sleep(1)
 
-        fallback = tasks.create_task(probe_ipv4(fallback_host))
-        async for probe in asyncio.as_completed((primary, fallback)):
-            if await probe:
-                (fallback if probe is primary else primary).cancel()
-                return True
-    return False
+    while not await probe_ipv4(host):
+        await asyncio.sleep(1)
 
 
 async def verify_vpn_startup() -> None:
     try:
         await verify_ipv4()
     except RuntimeError:
-        # A new tunnel can exchange WireGuard packets before passing an HTTPS probe.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _VPN_STARTUP_RETRY_WINDOW
-        async with asyncio.timeout_at(deadline):
-            while True:
-                await asyncio.sleep(1)
-                # Give the primary a head start without ending a slow probe.
-                if await retry_ipv4((deadline - loop.time()) / 2):
-                    return
+        pass
+    else:
+        return
+
+    # A new tunnel can exchange WireGuard packets before passing an HTTPS probe.
+    primary_host, fallback_host = _IPV4_PROBE_TARGETS
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _VPN_STARTUP_RETRY_WINDOW
+    async with asyncio.timeout_at(deadline), asyncio.TaskGroup() as tasks:
+        await asyncio.sleep(1)
+        primary = tasks.create_task(probe_ipv4(primary_host))
+        # Start the fallback after a failure or if waiting longer would crowd it out.
+        await asyncio.wait((primary,), timeout=(deadline - loop.time()) / 2)
+        if primary.done() and primary.result():
+            return
+
+        probes = (
+            tasks.create_task(retry_ipv4_probe(primary_host, primary)),
+            tasks.create_task(retry_ipv4_probe(fallback_host)),
+        )
+        _, pending = await asyncio.wait(probes, return_when=asyncio.FIRST_COMPLETED)
+        for probe in pending:
+            probe.cancel()
 
 
 class Gateway:
